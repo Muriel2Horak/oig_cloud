@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
+from .house_load import backup_ev_power_entity, kw_per_unit
+
 _LOGGER = logging.getLogger(__name__)
 
 UNKNOWN_PROFILE_LABEL = "Neznámý profil"
@@ -31,10 +33,12 @@ class AdaptiveConsumptionHelper:
         hass: Optional[HomeAssistant],
         box_id: str,
         iso_tz_offset: str = "+00:00",
+        options: Optional[Dict[str, Any]] = None,
     ) -> None:
         self._hass = hass
         self._box_id = box_id
         self._iso_tz_offset = iso_tz_offset
+        self._ev_power_entity = backup_ev_power_entity(options)
 
     @staticmethod
     def _strip_similarity_parens(value: str) -> str:
@@ -401,12 +405,17 @@ class AdaptiveConsumptionHelper:
             )
             end_time = dt_util.now()
 
+            ev_sensor = self._ev_power_entity
+            entities = {consumption_sensor}
+            if ev_sensor:
+                entities.add(ev_sensor)
+
             stats = await hass.async_add_executor_job(
                 lambda: statistics_during_period(
                     hass,
                     start_time,
                     end_time,
-                    {consumption_sensor},
+                    entities,
                     "hour",
                     None,
                     {"mean"},
@@ -416,17 +425,35 @@ class AdaptiveConsumptionHelper:
             if not stats or consumption_sensor not in stats:
                 return []
 
+            ev_kw_by_start = self._car_kw_by_hour(hass, stats, ev_sensor)
             hourly_values = []
             for stat in stats[consumption_sensor]:
                 mean_value = stat.get("mean")
                 if mean_value is not None:
-                    hourly_values.append(mean_value / 1000)
+                    car_kw = ev_kw_by_start.get(stat.get("start"), 0.0)
+                    hourly_values.append(max(0.0, mean_value / 1000 - car_kw))
 
             return hourly_values
 
         except Exception as e:
             _LOGGER.debug("Error getting today hourly consumption: %s", e)
             return []
+
+    @staticmethod
+    def _car_kw_by_hour(
+        hass: HomeAssistant, stats: Dict[str, Any], ev_sensor: Optional[str]
+    ) -> Dict[Any, float]:
+        """Mean car draw (kW) per statistics hour; empty without a car on backup."""
+        if not ev_sensor or ev_sensor not in stats:
+            return {}
+        state = hass.states.get(ev_sensor)
+        unit = state.attributes.get("unit_of_measurement") if state else None
+        factor = kw_per_unit(unit)
+        return {
+            stat.get("start"): max(0.0, float(stat["mean"]) * factor)
+            for stat in stats[ev_sensor]
+            if stat.get("mean") is not None
+        }
 
     async def calculate_recent_consumption_ratio(
         self, adaptive_profiles: Optional[Dict[str, Any]], hours: int = 3

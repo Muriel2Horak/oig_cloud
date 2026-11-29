@@ -15,6 +15,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.util import dt as dt_util
 
+from ..battery_forecast.data.house_load import (
+    backup_ev_power_entity,
+    kw_per_unit,
+    subtract_hourly,
+)
+
 _LOGGER = logging.getLogger(__name__)
 
 # 72h Consumption Profiling Constants
@@ -940,7 +946,31 @@ class OigCloudAdaptiveLoadProfilesSensor(SensorEntity):
             self._last_profile_reason = "no_hourly_stats"
             _LOGGER.debug("No hourly statistics data for %s", sensor_entity_id)
             return None
+        ev_entity = backup_ev_power_entity(
+            getattr(self._config_entry, "options", None)
+        )
+        if ev_entity:
+            ev_series = await self._load_power_kwh_series(
+                ev_entity, start_time, end_time
+            )
+            hourly_series = subtract_hourly(hourly_series, ev_series)
         return hourly_series
+
+    async def _load_power_kwh_series(
+        self, sensor_entity_id: str, start_time: datetime, end_time: datetime
+    ) -> List[Tuple[datetime, float]]:
+        """Hourly energy (kWh) of a power sensor in kW or W, from its hourly mean."""
+        unit = None
+        if self._hass:
+            state = self._hass.states.get(sensor_entity_id)
+            if state:
+                unit = state.attributes.get("unit_of_measurement")
+        # _load_hourly_series reads a mean as W; this sensor may report kW.
+        watts_to_unit = 1000.0 * kw_per_unit(unit)
+        series = await self._load_hourly_series(
+            sensor_entity_id, start_time, end_time, value_field="mean"
+        )
+        return [(when, value * watts_to_unit) for when, value in series]
 
     def _prepare_profile_candidates(
         self,

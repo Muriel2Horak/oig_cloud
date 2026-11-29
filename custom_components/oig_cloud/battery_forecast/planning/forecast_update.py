@@ -1991,6 +1991,7 @@ async def _prepare_forecast_inputs(sensor: Any, bucket_start: datetime) -> Optio
         sensor.hass or sensor._hass,
         sensor._box_id,
         ISO_TZ_OFFSET,
+        options=getattr(getattr(sensor, "_config_entry", None), "options", None),
     )
     adaptive_profiles = await adaptive_helper.get_adaptive_load_prediction()
 

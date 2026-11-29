@@ -18,7 +18,9 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from ...ev.backup_guard import car_draw_kw
 from ...shared.energy_publisher import EnergyMqttPublisher
+from ..data.house_load import backup_ev_power_entity, house_watts
 from ..planning import auto_switch as auto_switch_module
 from ..planning.energy_telemetry_job import EnergyTelemetryJob, share_energy_data
 from ..planning.live_load import handle_live_load_reading, live_load_enabled
@@ -214,6 +216,14 @@ def _live_load_watts(state) -> float | None:
     return None if math.isnan(value) else value
 
 
+def _house_live_watts(sensor, hass, watts: float) -> float:
+    """The backup load reading less a car charging on the backup output."""
+    options = getattr(getattr(sensor, "_config_entry", None), "options", None) or {}
+    if backup_ev_power_entity(options) is None:
+        return watts
+    return house_watts(watts, car_draw_kw(hass, options))
+
+
 def _subscribe_live_load(sensor) -> None:
     """Follow the backup load so a jump replans at once (planning.live_load).
 
@@ -227,7 +237,9 @@ def _subscribe_live_load(sensor) -> None:
     watts = _live_load_watts(current) if current is not None else None
     if watts is not None:
         handle_live_load_reading(
-            sensor, getattr(current, "last_updated", None) or dt_util.now(), watts
+            sensor,
+            getattr(current, "last_updated", None) or dt_util.now(),
+            _house_live_watts(sensor, hass, watts),
         )
 
     @callback
@@ -237,7 +249,9 @@ def _subscribe_live_load(sensor) -> None:
         if reading is None:
             return
         handle_live_load_reading(
-            sensor, getattr(new_state, "last_updated", None) or dt_util.now(), reading
+            sensor,
+            getattr(new_state, "last_updated", None) or dt_util.now(),
+            _house_live_watts(sensor, hass, reading),
         )
 
     sensor.async_on_remove(async_track_state_change_event(hass, [entity_id], _on_change))
