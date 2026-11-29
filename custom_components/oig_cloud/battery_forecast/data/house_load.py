@@ -15,7 +15,7 @@ the hourly profile history, today's hourly correction and the live load.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ...const import (
     CONF_EV_CHARGER_POWER_ENTITY,
@@ -51,7 +51,7 @@ def subtract_hourly(load: HourlySeries, ev: Iterable[Tuple[datetime, float]]) ->
     An hour the car series lacks counts as no charging: a gap in the wallbox
     statistics must not remove house load.
     """
-    ev_by_hour = {}
+    ev_by_hour: Dict[Tuple[int, int, int, int], float] = {}
     for when, kwh in ev:
         key = _hour_key(when)
         ev_by_hour[key] = ev_by_hour.get(key, 0.0) + max(0.0, float(kwh))

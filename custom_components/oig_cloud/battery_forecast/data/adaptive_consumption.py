@@ -6,7 +6,7 @@ import asyncio
 import logging
 import math
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
@@ -436,7 +436,7 @@ class AdaptiveConsumptionHelper:
 
     @staticmethod
     def _house_hourly_kw(
-        backup_rows: List[Dict[str, Any]], car_kw_by_start: Dict[Any, float]
+        backup_rows: Sequence[Mapping[str, Any]], car_kw_by_start: Dict[Any, float]
     ) -> List[float]:
         """Hourly backup load (kW mean of W rows) less the car in the same hour."""
         return [
