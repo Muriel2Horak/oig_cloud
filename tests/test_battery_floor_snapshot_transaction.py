@@ -9,8 +9,8 @@ persisted.
 
 The fix is one immutable snapshot captured before any awaited planner input
 collection, threaded through readiness and planning, with an identity check
-(entity ID, raw state, ``last_updated``) immediately before the first result
-side effect. A mismatch discards the entire result and leaves the bucket
+(entity ID, raw state, source class) immediately before the first result
+side effect. A re-report of the same value is not a change. A mismatch discards the entire result and leaves the bucket
 open for the next tick; a stable identity commits exactly as before.
 """
 
@@ -340,6 +340,8 @@ async def test_floor_identity_change_before_commit_discards_plan(
     assert sensor._plan_lock_modes == pre_run_lock_modes
     assert sensor._charging_metrics == pre_run_charging_metrics
     assert "planner_decision_trace" not in sensor._charging_metrics
+    # The next 15-minute tick is too late: the discarded run retries shortly.
+    assert sensor._retry_delay == pytest.approx(10.0)
 
     # A later, stable run is not blinded by the rollback: it must compute and
     # commit its own fresh lock/trace exactly once.
@@ -430,6 +432,35 @@ async def test_stable_floor_snapshot_commits_once(hass, planner_env):
 # ---------------------------------------------------------------------------
 # 4. Backward compatibility: a config-entry-like double without `.options`
 # ---------------------------------------------------------------------------
+
+
+async def test_same_floor_re_reported_during_the_run_still_commits(
+    hass, planner_env, monkeypatch
+):
+    """29. 11. 2026: the proxy re-published bat_min=20 every 2-3 minutes with an
+    unchanged value. At 21:15:32 one landed inside the 21:15:30 run, the run was
+    discarded as "floor changed", no plan was published and the auto switch
+    never ran, so the box stayed in Home 1 against a Home UPS plan. Only a
+    different value is a floor change; a fresh ``last_updated`` is not."""
+    sensor = _PlannerSensor(hass, _local_only())
+    _set_floor(hass, "20")
+    await hass.async_block_till_done()
+    captured = hass.states.get(BAT_MIN_ENTITY_ID).last_updated
+
+    def re_report_after_plan(*_args, **_kwargs):
+        hass.states.async_set(BAT_MIN_ENTITY_ID, "20", force_update=True)
+        assert hass.states.get(BAT_MIN_ENTITY_ID).last_updated != captured
+        return _PlanResult()
+
+    monkeypatch.setattr(
+        forecast_update_module, "plan_battery_schedule", re_report_after_plan
+    )
+
+    await forecast_update_module.async_update(sensor)
+
+    assert planner_env.spies["_apply_planner_results"].calls == 1
+    assert planner_env.spies["_dispatch_forecast_updated"].calls == 1
+    assert sensor._last_forecast_bucket is not None
 
 
 async def test_capture_box_floor_snapshot_tolerates_config_entry_without_options(

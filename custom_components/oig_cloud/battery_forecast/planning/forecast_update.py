@@ -399,11 +399,16 @@ def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
 
 
 def _box_floor_snapshot_is_current(sensor: Any, snapshot: BoxFloorSnapshot) -> bool:
-    """Re-read identity only (entity ID, raw state, ``last_updated``) and compare.
+    """Re-read identity only (entity ID, raw state, source class) and compare.
 
     Called immediately before the first result side effect. Does not
     reclassify or recompute anything -- an identity match is the only
     condition under which the already-computed result may commit.
+
+    ``last_updated`` is not identity: the proxy re-publishes an unchanged
+    bat_min every few minutes, and on 29. 11. 2026 one such re-report inside a
+    run discarded the plan, so no plan was published and the auto switch did
+    not run. Only a different value (or unavailability) is a floor change.
 
     The local/cloud configuration class is part of identity: a mode switch
     during awaited planning means the snapshot and the result were derived
@@ -430,8 +435,24 @@ def _box_floor_snapshot_is_current(sensor: Any, snapshot: BoxFloorSnapshot) -> b
             state = None
 
     raw_state = getattr(state, "state", None) if state is not None else None
-    last_updated = getattr(state, "last_updated", None) if state is not None else None
-    return raw_state == snapshot.raw_state and last_updated == snapshot.last_updated
+    return raw_state == snapshot.raw_state
+
+
+# Retry delay after a discarded run, as for the other box-floor deferrals:
+# the next 15-minute tick would leave the published plan (and the auto switch
+# that follows it) a whole interval behind a box that already moved.
+_FLOOR_DISCARD_RETRY_SECONDS = 10.0
+
+
+def _discard_for_floor_change(
+    sensor: Any, pre_run: tuple[Any, Any, Any], message: str
+) -> None:
+    """Roll back what the discarded run wrote, say so, and retry shortly."""
+    sensor._plan_lock_until, sensor._plan_lock_modes, sensor._charging_metrics = pre_run
+    sensor._log_rate_limited(
+        "box_floor_changed_before_commit", "info", message, cooldown_s=300.0
+    )
+    sensor._schedule_forecast_retry(_FLOOR_DISCARD_RETRY_SECONDS)
 
 
 def _resolve_proxy_bat_min(sensor: Any) -> tuple[Optional[float], str]:
@@ -2175,14 +2196,10 @@ async def async_update(sensor: Any) -> None:  # noqa: C901
         # on a floor the box no longer reports. mark_bucket_done stays False,
         # so the bucket is left open and the next tick retries.
         if not _box_floor_snapshot_is_current(sensor, box_floor):
-            sensor._plan_lock_until = pre_run_plan_lock_until
-            sensor._plan_lock_modes = pre_run_plan_lock_modes
-            sensor._charging_metrics = pre_run_charging_metrics
-            sensor._log_rate_limited(
-                "box_floor_changed_before_commit",
-                "debug",
+            _discard_for_floor_change(
+                sensor,
+                (pre_run_plan_lock_until, pre_run_plan_lock_modes, pre_run_charging_metrics),
                 "BOX floor changed during planner run; discarding result",
-                cooldown_s=300.0,
             )
             return
 
@@ -2196,14 +2213,10 @@ async def async_update(sensor: Any) -> None:  # noqa: C901
         # the floor once more after that await so a concurrent local-proxy
         # update cannot commit a plan built from a stale safety boundary.
         if not _box_floor_snapshot_is_current(sensor, box_floor):
-            sensor._plan_lock_until = pre_run_plan_lock_until
-            sensor._plan_lock_modes = pre_run_plan_lock_modes
-            sensor._charging_metrics = pre_run_charging_metrics
-            sensor._log_rate_limited(
-                "box_floor_changed_before_commit",
-                "debug",
+            _discard_for_floor_change(
+                sensor,
+                (pre_run_plan_lock_until, pre_run_plan_lock_modes, pre_run_charging_metrics),
                 "BOX floor changed before planner commit; discarding result",
-                cooldown_s=300.0,
             )
             return
         # M4: only mark the bucket complete once the planner produced a
