@@ -106,7 +106,8 @@ async def test_today_correction_counts_the_house_only(monkeypatch):
 
     monkeypatch.setattr(rec_stats, "statistics_during_period", _stats)
     hass = _Hass({WALLBOX: _state(0)})
-    helper = adaptive_module.AdaptiveConsumptionHelper(hass, "123", options=ON_BACKUP)
+    helper = adaptive_module.AdaptiveConsumptionHelper(hass, "123")
+    helper.ev_power_entity = backup_ev_power_entity(ON_BACKUP)
 
     assert await helper.get_today_hourly_consumption() == pytest.approx([0.71, 0.65])
 

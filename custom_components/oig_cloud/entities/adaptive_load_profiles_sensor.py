@@ -946,15 +946,20 @@ class OigCloudAdaptiveLoadProfilesSensor(SensorEntity):
             self._last_profile_reason = "no_hourly_stats"
             _LOGGER.debug("No hourly statistics data for %s", sensor_entity_id)
             return None
-        ev_entity = backup_ev_power_entity(
-            getattr(self._config_entry, "options", None)
-        )
-        if ev_entity:
-            ev_series = await self._load_power_kwh_series(
-                ev_entity, start_time, end_time
-            )
-            hourly_series = subtract_hourly(hourly_series, ev_series)
-        return hourly_series
+        return await self._without_backup_car(hourly_series, start_time, end_time)
+
+    async def _without_backup_car(
+        self,
+        hourly_series: List[Tuple[datetime, float]],
+        start_time: datetime,
+        end_time: datetime,
+    ) -> List[Tuple[datetime, float]]:
+        """Backup load history less a car charging on the backup output."""
+        ev_entity = backup_ev_power_entity(getattr(self._config_entry, "options", None))
+        if not ev_entity:
+            return hourly_series
+        ev_series = await self._load_power_kwh_series(ev_entity, start_time, end_time)
+        return subtract_hourly(hourly_series, ev_series)
 
     async def _load_power_kwh_series(
         self, sensor_entity_id: str, start_time: datetime, end_time: datetime

@@ -31,6 +31,7 @@ from ...shared.cloud_contract import (
 from ...shared.integration_version import async_load_integration_version
 from ...shared.logging import resolve_no_telemetry
 from ..data.adaptive_consumption import AdaptiveConsumptionHelper
+from ..data.house_load import backup_ev_power_entity
 from ..data.input import get_load_avg_for_timestamp, get_solar_for_timestamp
 from ..economic_planner import (
     build_planner_decision_trace,
@@ -1991,7 +1992,9 @@ async def _prepare_forecast_inputs(sensor: Any, bucket_start: datetime) -> Optio
         sensor.hass or sensor._hass,
         sensor._box_id,
         ISO_TZ_OFFSET,
-        options=getattr(getattr(sensor, "_config_entry", None), "options", None),
+    )
+    adaptive_helper.ev_power_entity = backup_ev_power_entity(
+        getattr(getattr(sensor, "_config_entry", None), "options", None)
     )
     adaptive_profiles = await adaptive_helper.get_adaptive_load_prediction()
 

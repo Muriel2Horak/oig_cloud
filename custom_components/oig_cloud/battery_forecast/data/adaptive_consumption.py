@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from .house_load import backup_ev_power_entity, kw_per_unit
+from .house_load import kw_per_unit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,12 +33,13 @@ class AdaptiveConsumptionHelper:
         hass: Optional[HomeAssistant],
         box_id: str,
         iso_tz_offset: str = "+00:00",
-        options: Optional[Dict[str, Any]] = None,
     ) -> None:
         self._hass = hass
         self._box_id = box_id
         self._iso_tz_offset = iso_tz_offset
-        self._ev_power_entity = backup_ev_power_entity(options)
+        # Wallbox power sensor of a car on the backup output; today's load leaves
+        # it out (data.house_load.backup_ev_power_entity sets it from options).
+        self.ev_power_entity: Optional[str] = None
 
     @staticmethod
     def _strip_similarity_parens(value: str) -> str:
@@ -405,7 +406,7 @@ class AdaptiveConsumptionHelper:
             )
             end_time = dt_util.now()
 
-            ev_sensor = self._ev_power_entity
+            ev_sensor = self.ev_power_entity
             entities = {consumption_sensor}
             if ev_sensor:
                 entities.add(ev_sensor)
@@ -425,19 +426,24 @@ class AdaptiveConsumptionHelper:
             if not stats or consumption_sensor not in stats:
                 return []
 
-            ev_kw_by_start = self._car_kw_by_hour(hass, stats, ev_sensor)
-            hourly_values = []
-            for stat in stats[consumption_sensor]:
-                mean_value = stat.get("mean")
-                if mean_value is not None:
-                    car_kw = ev_kw_by_start.get(stat.get("start"), 0.0)
-                    hourly_values.append(max(0.0, mean_value / 1000 - car_kw))
-
-            return hourly_values
+            return self._house_hourly_kw(
+                stats[consumption_sensor], self._car_kw_by_hour(hass, stats, ev_sensor)
+            )
 
         except Exception as e:
             _LOGGER.debug("Error getting today hourly consumption: %s", e)
             return []
+
+    @staticmethod
+    def _house_hourly_kw(
+        backup_rows: List[Dict[str, Any]], car_kw_by_start: Dict[Any, float]
+    ) -> List[float]:
+        """Hourly backup load (kW mean of W rows) less the car in the same hour."""
+        return [
+            max(0.0, row["mean"] / 1000 - car_kw_by_start.get(row.get("start"), 0.0))
+            for row in backup_rows
+            if row.get("mean") is not None
+        ]
 
     @staticmethod
     def _car_kw_by_hour(
