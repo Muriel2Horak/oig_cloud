@@ -16,6 +16,7 @@ from ...const import (
     DEFAULT_BOILER_BATTERY_CYCLE_COST,
     DOMAIN,
 )
+from ...control import proxy_control as pc
 from ...control.proxy_control import effective_charge_rate_kw
 from ...core.data_source import (
     DATA_SOURCE_CLOUD_ONLY,
@@ -1276,6 +1277,36 @@ def _planner_max_intervals(spot_prices: list[dict[str, Any]]) -> int:
     return 36 * 4
 
 
+def _planner_action_capabilities(
+    sensor: Any, options: dict[str, Any]
+) -> tuple[set[str], float]:
+    """Select opt-in actions only while their local proxy controls are usable."""
+    control_available = bool(
+        pc.control_enabled(sensor._config_entry)
+        and pc.local_route_available(sensor._hass, sensor._config_entry)
+    )
+    hold_requested = bool(options.get("battery_hold_planning", False))
+    export_requested = bool(options.get("battery_export_planning", False))
+    export_limit_w = max(0.0, float(options.get("proxy_export_limit_w", 0) or 0))
+    controller = (
+        controller_for_sensor(sensor)
+        if control_available and (hold_requested or export_requested)
+        else None
+    )
+    cooldown_active = bool(controller and controller.capabilities_disabled)
+    enabled_actions = {"discharge", "charge"}
+    if hold_requested and control_available and not cooldown_active:
+        enabled_actions.add("hold")
+    if (
+        export_requested
+        and export_limit_w > 0
+        and control_available
+        and not cooldown_active
+    ):
+        enabled_actions.add("export")
+    return enabled_actions, export_limit_w
+
+
 def _flex_planner_inputs(
     flex_plan: Optional[FlexPlan], solar_kwh_list: list[float], n: int
 ) -> tuple[list[float], Optional[list[bool]]]:
@@ -1365,6 +1396,7 @@ def _run_planner(
         ups_required = _flex_ups_required(flex_plan, len(spot_prices))
 
         opts = getattr(sensor._config_entry, "options", None) or {}
+        enabled_actions, export_limit_w = _planner_action_capabilities(sensor, opts)
         # NOTE: the `battery_efficiency` sensor measures DC/coulombic efficiency
         # (~99%) from the battery's own charge/discharge energy counters — it is
         # NOT the AC round-trip (grid -> house) the planner economics need, which
@@ -1445,6 +1477,13 @@ def _run_planner(
             battery_wear_czk_per_kwh=_battery_wear_czk_per_kwh(opts),
             ups_allowed=ups_allowed,
             ups_required=ups_required,
+            action_set=enabled_actions,
+            # Convert the configured W ceiling to the optimizer's 15-minute
+            # energy budget. The executor independently applies the same cap.
+            export_kwh_per_slot=export_limit_w / 4000.0,
+            bat_min_change_cost_czk=max(
+                0.0, float(opts.get("bat_min_change_cost_czk", 0.1) or 0.0)
+            ),
         )
 
         result = plan_battery_schedule(planner_inputs)
@@ -1492,6 +1531,28 @@ def _run_planner(
         )
         guarded_modes = _keep_ups_blocks(guarded_modes, result.modes, ups_allowed)
         guarded_modes = _force_ups_required(guarded_modes, ups_required)
+        battery_actions: list[str] = []
+        battery_export_power_w: list[float] = []
+        for i, mode in enumerate(guarded_modes):
+            planned_mode = result.modes[i] if i < len(result.modes) else mode
+            planned_state = result.states[i] if i < len(result.states) else None
+            if mode == CBBMode.HOME_UPS.value:
+                action = "charge"
+            elif planned_mode == CBBMode.HOME_UPS.value:
+                # A guard that removes UPS charging cannot leave a stale charge
+                # action attached to a Home 1 slot.
+                action = "discharge"
+            else:
+                action = getattr(planned_state, "battery_action", "discharge")
+                if action not in enabled_actions:
+                    action = "discharge"
+            battery_actions.append(action)
+            battery_export_power_w.append(
+                float(getattr(planned_state, "battery_export_kwh", 0.0) or 0.0)
+                * 4000.0
+                if action == "export"
+                else 0.0
+            )
         timeline = build_planner_timeline(
             modes=guarded_modes,
             spot_prices=spot_prices,
@@ -1508,6 +1569,9 @@ def _run_planner(
                 max(0.0, float(raw) - float(adjusted))
                 for raw, adjusted in zip(solar_kwh_list, planner_solar)
             ],
+            battery_actions=battery_actions,
+            battery_export_power_w=battery_export_power_w,
+            planning_min_capacity=planning_min_kwh,
         )
         attach_planner_reasons(timeline, result.decisions)
         attach_home1_extra_costs(timeline, getattr(result, "home1_extra_costs", []))

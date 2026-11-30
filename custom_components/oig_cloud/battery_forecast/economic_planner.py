@@ -356,6 +356,30 @@ def _simulate_with_actions(actions: List[str], inputs: PlannerInputs) -> List[Si
             export_price,
             inputs.battery_wear_czk_per_kwh,
         )
+        battery_export_kwh = 0.0
+        if action == "export":
+            solar_surplus = max(0.0, solar - min(solar, load))
+            charge_input = min(
+                solar_surplus,
+                max(0.0, (inputs.max_capacity_kwh - soc) / DEFAULT_CHARGE_EFFICIENCY),
+            )
+            soc_after_solar = min(
+                inputs.max_capacity_kwh,
+                soc + charge_input * DEFAULT_CHARGE_EFFICIENCY,
+            )
+            remaining_load = max(0.0, load - min(solar, load))
+            battery_to_load = min(
+                remaining_load,
+                max(0.0, soc_after_solar - inputs.hw_min_kwh) * DEFAULT_EFFICIENCY,
+            )
+            soc_after_load = max(
+                inputs.hw_min_kwh,
+                soc_after_solar - battery_to_load / DEFAULT_EFFICIENCY,
+            )
+            battery_export_kwh = min(
+                inputs.export_kwh_per_slot,
+                max(0.0, soc_after_load - inputs.planning_min_kwh) * DEFAULT_EFFICIENCY,
+            )
         states.append(
             SimulatedState(
                 interval_index=i,
@@ -367,6 +391,7 @@ def _simulate_with_actions(actions: List[str], inputs: PlannerInputs) -> List[Si
                 cost_czk=float(cost),
                 mode=_action_mode(action),
                 battery_action=action,
+                battery_export_kwh=battery_export_kwh,
             )
         )
         soc = new_soc

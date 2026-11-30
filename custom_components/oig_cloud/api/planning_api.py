@@ -81,6 +81,7 @@ def _build_planner_inputs(
     soc_start_kwh: float,
     config_overrides: dict[str, Any],
     defaults: dict[str, Any],
+    export_prices: list[float] | None = None,
 ) -> PlannerInputs:
     cfg = dict(defaults)
     cfg.update(config_overrides or {})
@@ -88,23 +89,40 @@ def _build_planner_inputs(
     # The simulator exposes the action/capability inputs used by newer planner
     # implementations, while remaining compatible with older PlannerInputs.
     # Cloud-only defaults intentionally retain the legacy two-action plan.
-    local_proxy_control = cfg.get("local_proxy_control", False) or cfg.get(
-        "data_source_mode"
-    ) == "local"
+    proxy_control_enabled = bool(
+        cfg.get("control_via_proxy", cfg.get("local_proxy_control", False))
+    )
+    local_route_available = bool(
+        cfg.get(
+            "local_route_available",
+            cfg.get("data_source_mode") == "local"
+            or cfg.get("local_proxy_control", False),
+        )
+    )
+    local_proxy_control = proxy_control_enabled and local_route_available
     hold_enabled = bool(cfg.get("battery_hold_planning", False) and local_proxy_control)
     export_enabled = bool(
         cfg.get("battery_export_planning", False)
+        and local_proxy_control
         and float(cfg.get("proxy_export_limit_w", 0) or 0) > 0
     )
     optional_inputs = {
-        "action_set": ["discharge", "charge"]
-        + (["hold"] if hold_enabled else [])
-        + (["export"] if export_enabled else []),
+        "action_set": set(
+            ["discharge", "charge"]
+            + (["hold"] if hold_enabled else [])
+            + (["export"] if export_enabled else [])
+        ),
         "proxy_export_limit_w": float(cfg.get("proxy_export_limit_w", 0) or 0),
         "export_limit_w": float(cfg.get("proxy_export_limit_w", 0) or 0),
+        "export_kwh_per_slot": max(
+            0.0, float(cfg.get("proxy_export_limit_w", 0) or 0)
+        ) / 4000.0,
+        "export_prices": list(export_prices) if export_prices is not None else None,
         # Boundary changes use a small positive default to avoid noisy bat_min
         # writes; callers may set it to zero to disable that penalty.
-        "bat_min_change_cost_czk": float(cfg.get("bat_min_change_cost_czk", 0.0)),
+        "bat_min_change_cost_czk": max(
+            0.0, float(cfg.get("bat_min_change_cost_czk", 0.1))
+        ),
     }
     supported = {item.name for item in fields(PlannerInputs)}
     planner_values = {
@@ -155,6 +173,7 @@ def _planner_result_to_response(inputs: PlannerInputs, preset_id: str | None) ->
         "horizon_intervals": len(inputs.intervals),
         "interval_minutes": 15,
         "prices": list(inputs.prices),
+        "export_prices": list(inputs.export_prices or []),
         "timeline": timeline,
         "summary": {
             "total_cost_czk": round(result.total_cost, 4),
@@ -221,6 +240,9 @@ class OIGCloudPlannerSimulateView(HomeAssistantView):
                         {"error": f"Unknown preset '{preset_id}'"}, status=400
                     )
                 prices = preset["prices"]
+                export_prices = payload.get(
+                    "export_prices", preset.get("export_prices")
+                )
                 solar = preset["solar"]
                 consumption = preset["consumption"]
                 config_overrides = payload.get("config_overrides") or {}
@@ -242,6 +264,7 @@ class OIGCloudPlannerSimulateView(HomeAssistantView):
                             status=400,
                         )
                 prices = payload["prices"]
+                export_prices = payload.get("export_prices")
                 solar = payload["solar"]
                 consumption = payload["consumption"]
                 if "soc_start" not in payload:
@@ -260,6 +283,12 @@ class OIGCloudPlannerSimulateView(HomeAssistantView):
                 return web.json_response(
                     {"error": "prices/solar/consumption must be arrays"}, status=400
                 )
+            if export_prices is not None and (
+                not isinstance(export_prices, list) or len(export_prices) != len(prices)
+            ):
+                return web.json_response(
+                    {"error": "export_prices must match prices length"}, status=400
+                )
 
             n = len(prices)
             if n == 0 or n != len(solar) or n != len(consumption):
@@ -276,7 +305,13 @@ class OIGCloudPlannerSimulateView(HomeAssistantView):
                 )
 
             inputs = _build_planner_inputs(
-                prices, solar, consumption, soc_start_kwh, config_overrides, defaults
+                prices,
+                solar,
+                consumption,
+                soc_start_kwh,
+                config_overrides,
+                defaults,
+                export_prices=export_prices,
             )
             response_body = _planner_result_to_response(inputs, preset_id)
             return web.json_response(response_body)

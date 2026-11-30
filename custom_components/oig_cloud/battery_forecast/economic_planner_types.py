@@ -139,6 +139,8 @@ class SimulatedState:
     mode: int
     # Action is distinct from box mode: hold/export/discharge all run Home 1.
     battery_action: str = "discharge"
+    # Battery energy sold to the grid, excluding any PV surplus export.
+    battery_export_kwh: float = 0.0
 
 
 @dataclass

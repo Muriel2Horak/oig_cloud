@@ -18,12 +18,14 @@ from ..economic_planner import (
     REASON_PRICE_SPREAD,
     REASON_SWITCH_NOT_WORTH_IT,
 )
+from ..economic_planner_types import DEFAULT_CHARGE_EFFICIENCY
 from ..types import (
     CBB_MODE_HOME_II,
     CBB_MODE_HOME_I,
     CBB_MODE_HOME_III,
     CBB_MODE_HOME_UPS,
     CBB_MODE_NAMES,
+    DEFAULT_EFFICIENCY,
 )
 
 # Why the optimizer holds a slot in UPS. No price here: a block's summary adds its
@@ -61,6 +63,8 @@ def build_planner_timeline(
     log_rate_limited: Optional[Any] = None,
     solar_reduction_kwh: Optional[List[float]] = None,
     battery_actions: Optional[List[str]] = None,
+    battery_export_power_w: Optional[List[float]] = None,
+    planning_min_capacity: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Build timeline in legacy format from planner modes.
 
@@ -99,7 +103,6 @@ def build_planner_timeline(
 
         action = battery_actions[i] if battery_actions and i < len(battery_actions) else None
         # HOLD and EXPORT are battery actions while the inverter remains in Home 1.
-        # Until the interval simulator models these separately, use Home 1 physics.
         box_mode = (
             CBB_MODE_HOME_I
             if action in {"discharge", "hold", "export"}
@@ -107,22 +110,72 @@ def build_planner_timeline(
             if action == "charge"
             else mode
         )
-        res = simulate_interval(
-            mode=box_mode,
-            solar_kwh=solar_kwh,
-            load_kwh=load_kwh,
-            battery_soc_kwh=soc,
-            capacity_kwh=max_capacity,
-            hw_min_capacity_kwh=hw_min_capacity,
-            charge_efficiency=efficiency,
-            discharge_efficiency=efficiency,
-            home_charge_rate_kwh_15min=charge_rate_kwh_15min,
-        )
-        soc = res.new_soc_kwh
+        battery_export_kwh = 0.0
+        if action == "hold":
+            solar_to_load = min(solar_kwh, load_kwh)
+            remaining_load = max(0.0, load_kwh - solar_to_load)
+            solar_surplus = max(0.0, solar_kwh - solar_to_load)
+            solar_charge = min(
+                solar_surplus,
+                max(0.0, (max_capacity - soc) / DEFAULT_CHARGE_EFFICIENCY),
+            )
+            soc = min(max_capacity, soc + solar_charge * DEFAULT_CHARGE_EFFICIENCY)
+            grid_export = max(0.0, solar_surplus - solar_charge)
+            grid_import = remaining_load
+            solar_charge_kwh = solar_charge
+            grid_charge_kwh = 0.0
+        elif action == "export":
+            solar_to_load = min(solar_kwh, load_kwh)
+            remaining_load = max(0.0, load_kwh - solar_to_load)
+            solar_surplus = max(0.0, solar_kwh - solar_to_load)
+            solar_charge = min(
+                solar_surplus,
+                max(0.0, (max_capacity - soc) / DEFAULT_CHARGE_EFFICIENCY),
+            )
+            after_solar = min(
+                max_capacity, soc + solar_charge * DEFAULT_CHARGE_EFFICIENCY
+            )
+            grid_export = max(0.0, solar_surplus - solar_charge)
+            available_output = max(0.0, after_solar - hw_min_capacity) * DEFAULT_EFFICIENCY
+            battery_to_load = min(remaining_load, available_output)
+            after_load = max(
+                hw_min_capacity,
+                after_solar - battery_to_load / DEFAULT_EFFICIENCY,
+            )
+            grid_import = max(0.0, remaining_load - battery_to_load)
+            battery_export_kwh = (
+                max(0.0, float(battery_export_power_w[i] or 0.0)) / 4000.0
+                if battery_export_power_w and i < len(battery_export_power_w)
+                else 0.0
+            )
+            floor = planning_min_capacity or hw_min_capacity
+            battery_export_kwh = min(
+                battery_export_kwh,
+                max(0.0, after_load - floor) * DEFAULT_EFFICIENCY,
+            )
+            soc = max(floor, after_load - battery_export_kwh / DEFAULT_EFFICIENCY)
+            grid_export += battery_export_kwh
+            solar_charge_kwh = solar_charge
+            grid_charge_kwh = 0.0
+        else:
+            res = simulate_interval(
+                mode=box_mode,
+                solar_kwh=solar_kwh,
+                load_kwh=load_kwh,
+                battery_soc_kwh=soc,
+                capacity_kwh=max_capacity,
+                hw_min_capacity_kwh=hw_min_capacity,
+                charge_efficiency=efficiency,
+                discharge_efficiency=efficiency,
+                home_charge_rate_kwh_15min=charge_rate_kwh_15min,
+            )
+            soc = res.new_soc_kwh
+            grid_import = res.grid_import_kwh
+            grid_export = res.grid_export_kwh
+            solar_charge_kwh = res.solar_charge_kwh
+            grid_charge_kwh = res.grid_charge_kwh
 
-        net_cost = (res.grid_import_kwh * spot_price) - (
-            res.grid_export_kwh * export_price
-        )
+        net_cost = (grid_import * spot_price) - (grid_export * export_price)
 
         timeline.append(
             {
@@ -144,15 +197,16 @@ def build_planner_timeline(
                 ),
                 "solar_kwh": round(solar_kwh, 6),
                 "load_kwh": round(load_kwh, 6),
-                "grid_import": round(res.grid_import_kwh, 6),
-                "grid_export": round(res.grid_export_kwh, 6),
-                "grid_net": round(res.grid_import_kwh - res.grid_export_kwh, 6),
+                "grid_import": round(grid_import, 6),
+                "grid_export": round(grid_export, 6),
+                "grid_net": round(grid_import - grid_export, 6),
                 "spot_price": round(spot_price, 6),
                 "spot_price_czk": round(spot_price, 6),
                 "export_price_czk": round(export_price, 6),
                 "net_cost": round(net_cost, 6),
-                "solar_charge_kwh": round(max(0.0, res.solar_charge_kwh), 6),
-                "grid_charge_kwh": round(max(0.0, res.grid_charge_kwh), 6),
+                "solar_charge_kwh": round(max(0.0, solar_charge_kwh), 6),
+                "grid_charge_kwh": round(max(0.0, grid_charge_kwh), 6),
+                "battery_export_power_w": round(battery_export_kwh * 4000.0, 3),
             }
         )
         if spot_prices[i].get("estimated"):

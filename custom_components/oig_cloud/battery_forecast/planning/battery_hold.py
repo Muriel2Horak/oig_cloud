@@ -51,7 +51,10 @@ class BatteryHoldController:
     def capabilities_disabled(self) -> bool:
         until = self.state.get("cooldown_until")
         try:
-            return datetime.fromisoformat(str(until)) > _now()
+            deadline = datetime.fromisoformat(str(until))
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=timezone.utc)
+            return deadline > _now()
         except (TypeError, ValueError):
             return False
 
@@ -94,9 +97,19 @@ class BatteryHoldController:
         return dict(getattr(self.entry, "options", None) or {})
 
     async def _write_verified(self, value: float) -> bool:
+        if not pc.local_route_available(self.hass, self.entry):
+            raise RuntimeError("local proxy control route is unavailable")
         await pc.async_write(self.hass, self.box_id, _BAT_MIN_KEY, value, {})
         try:
-            timeout = max(0.0, float(self._options().get("hold_write_timeout_seconds", 120)))
+            timeout = max(
+                0.0,
+                float(
+                    self._options().get(
+                        "hold_readback_timeout_seconds",
+                        self._options().get("hold_write_timeout_seconds", 120),
+                    )
+                ),
+            )
         except (TypeError, ValueError):
             timeout = 120.0
         deadline = asyncio.get_running_loop().time() + timeout
@@ -126,19 +139,30 @@ class BatteryHoldController:
         self._save()
         return False
 
-    async def _write_floor_best_effort(self, floor: float) -> None:
+    async def _write_floor_best_effort(self, floor: float) -> bool:
+        if not pc.local_route_available(self.hass, self.entry):
+            _LOGGER.warning("HOLD floor restore skipped: local proxy route unavailable")
+            return False
         try:
-            await pc.async_write(self.hass, self.box_id, _BAT_MIN_KEY, floor, {})
+            return await self._write_verified(floor)
         except Exception as err:  # preserve the primary failure and keep safety state
             _LOGGER.warning("HOLD floor restore write failed: %s", err)
+            return False
 
     async def _fail_safe(self, floor: float, reason: str) -> bool:
-        await self._write_floor_best_effort(floor)
-        restored = self._read_live()
-        if restored is not None and math.isclose(restored, floor, abs_tol=0.01):
+        restored = await self._write_floor_best_effort(floor)
+        if restored:
             self.state["active_target_pct"] = None
         try:
-            minutes = max(1, float(self._options().get("hold_failure_cooldown_minutes", 60)))
+            minutes = max(
+                0,
+                float(
+                    self._options().get(
+                        "hold_cooldown_minutes",
+                        self._options().get("hold_failure_cooldown_minutes", 60),
+                    )
+                ),
+            )
         except (TypeError, ValueError):
             minutes = 60.0
         self.state["cooldown_until"] = (_now() + timedelta(minutes=minutes)).isoformat()
