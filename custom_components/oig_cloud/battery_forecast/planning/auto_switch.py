@@ -338,11 +338,18 @@ async def _apply_planned_battery_action(
         return
     if action == "hold" and get_current_box_mode(sensor) != SERVICE_MODE_HOME_1:
         return
+    if not await _apply_local_battery_action(sensor, action):
+        return
+    if action == "export":
+        await _start_planned_export(sensor, now, timeline)
+
+
+async def _apply_local_battery_action(sensor: Any, action: str) -> bool:
     controller = controller_for_sensor(sensor)
     if controller is not None:
         if not getattr(sensor, "_battery_hold_recovered", False):
             if not await controller.restore_after_restart():
-                return
+                return False
             sensor._battery_hold_recovered = True
         current = sensor._get_current_battery_capacity()
         maximum = sensor._get_max_battery_capacity()
@@ -350,9 +357,8 @@ async def _apply_planned_battery_action(
         if not await controller.apply_action(action, soc_pct):
             if action == "export":
                 await _stop_planned_export(sensor, "local HOLD release unavailable")
-            return
-    if action == "export":
-        await _start_planned_export(sensor, now, timeline)
+            return False
+    return True
 
 
 def _export_manager(sensor: Any) -> Any:
