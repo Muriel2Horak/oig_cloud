@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple, TypedDict
+from typing import Dict, List, Optional, Set, Tuple, TypedDict
 
 from .types import (
     DEFAULT_CHARGE_EFFICIENCY,
@@ -55,6 +55,13 @@ class PlannerInputs:
     # backup output charges: in Home 1 the inverter would feed it from the
     # battery and overload (ev.backup_guard). Wins over ups_allowed.
     ups_required: Optional[List[bool]] = None
+    # Optimizer actions. Defaults to the historical Home 1 / Home UPS pair.
+    action_set: Set[str] = field(default_factory=lambda: {"discharge", "charge"})
+    # Maximum battery energy exported to the grid in one slot; solar export is
+    # still handled by the ordinary Home 1 physics.
+    export_kwh_per_slot: float = 0.0
+    # Cost each time the proxy changes bat_min into or out of HOLD.
+    bat_min_change_cost_czk: float = 0.0
 
     @property
     def planning_min_kwh(self) -> float:
@@ -109,6 +116,14 @@ class PlannerInputs:
         if not (0.0 <= self.battery_wear_czk_per_kwh < float("inf")):
             raise ValueError("Battery wear must be a finite, non-negative cost")
 
+        valid_actions = {"discharge", "charge", "hold", "export"}
+        if not self.action_set or not self.action_set <= valid_actions:
+            raise ValueError("Action set must contain valid battery actions")
+        if not (0.0 <= self.export_kwh_per_slot < float("inf")):
+            raise ValueError("Export limit must be finite and non-negative")
+        if not (0.0 <= self.bat_min_change_cost_czk < float("inf")):
+            raise ValueError("bat_min change cost must be finite and non-negative")
+
 
 @dataclass
 class SimulatedState:
@@ -122,6 +137,8 @@ class SimulatedState:
     grid_export_kwh: float
     cost_czk: float
     mode: int
+    # Action is distinct from box mode: hold/export/discharge all run Home 1.
+    battery_action: str = "discharge"
 
 
 @dataclass

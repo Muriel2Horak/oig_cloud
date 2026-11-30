@@ -26,6 +26,7 @@ from .types import (
 _LOGGER = logging.getLogger(__name__)
 _HOME_1 = CBBMode.HOME_I.value
 _HOME_UPS = CBBMode.HOME_UPS.value
+_ACTIONS = ("discharge", "hold", "export", "charge")
 # The horizon's last four hours: one slot would swing with a single price.
 _CLOSING_PRICE_SLOTS = 16
 # Resolution of the optimizer's SoC grid: a numerical setting, not a preference.
@@ -158,6 +159,92 @@ def _simulate_interval_array(
     return new_soc, grid_import, grid_export
 
 
+def _action_mode(action: str) -> int:
+    return _HOME_UPS if action == "charge" else _HOME_1
+
+
+def _simulate_action(
+    soc: float,
+    solar: float,
+    load: float,
+    inputs: PlannerInputs,
+    action: str,
+) -> Tuple[float, float, float]:
+    """Simulate one optimizer action; HOLD deliberately ignores measured trickle.
+
+    The observed ~240 W Home 1 trickle is below forecast/model noise and is not
+    controllable. Treating it as guaranteed stored energy would make HOLD plans
+    optimistic, so only forecast PV surplus changes SoC in HOLD.
+    """
+    mode = _action_mode(action)
+    new_soc, grid_import, grid_export, _ = _simulate_interval(
+        soc, solar, load, 0.0, inputs, mode
+    )
+    if action == "hold":
+        # Home 1 physics already charges PV surplus, but must not discharge to load.
+        solar_to_load = min(solar, load)
+        remaining_load = max(0.0, load - solar_to_load)
+        solar_surplus = max(0.0, solar - solar_to_load)
+        charge_input = min(
+            solar_surplus,
+            max(0.0, (inputs.max_capacity_kwh - soc) / DEFAULT_CHARGE_EFFICIENCY),
+        )
+        new_soc = min(inputs.max_capacity_kwh, soc + charge_input * DEFAULT_CHARGE_EFFICIENCY)
+        grid_export = max(0.0, solar_surplus - charge_input)
+        grid_import = remaining_load
+    elif action == "export":
+        available = max(0.0, new_soc - inputs.planning_min_kwh) * DEFAULT_EFFICIENCY
+        battery_export = min(inputs.export_kwh_per_slot, available)
+        new_soc = max(inputs.planning_min_kwh, new_soc - battery_export / DEFAULT_EFFICIENCY)
+        grid_export += battery_export
+    return new_soc, grid_import, grid_export
+
+
+def _simulate_action_array(
+    soc: np.ndarray,
+    solar: float,
+    load: float,
+    inputs: PlannerInputs,
+    action: str,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized form of :func:`_simulate_action` for the optimizer DP."""
+    if action == "charge":
+        return _simulate_interval_array(soc, solar, load, inputs, _HOME_UPS)
+
+    solar_to_load = min(solar, load)
+    remaining_load = max(0.0, load - solar_to_load)
+    solar_surplus = max(0.0, solar - solar_to_load)
+    max_storable_input = (inputs.max_capacity_kwh - soc) / DEFAULT_CHARGE_EFFICIENCY
+    charge_from_solar = np.minimum(solar_surplus, np.maximum(0.0, max_storable_input))
+    new_soc = np.minimum(
+        inputs.max_capacity_kwh, soc + charge_from_solar * DEFAULT_CHARGE_EFFICIENCY
+    )
+    grid_export = np.maximum(0.0, solar_surplus - charge_from_solar)
+
+    if action == "hold":
+        # Ignore the uncontrollable measured Home 1 trickle; see scalar simulator.
+        return new_soc, np.full_like(soc, remaining_load), grid_export
+
+    available_output = np.maximum(0.0, new_soc - inputs.hw_min_kwh) * DEFAULT_EFFICIENCY
+    battery_to_load = np.minimum(remaining_load, available_output)
+    new_soc = np.where(
+        battery_to_load > 0.0,
+        np.maximum(inputs.hw_min_kwh, new_soc - battery_to_load / DEFAULT_EFFICIENCY),
+        new_soc,
+    )
+    grid_import = np.maximum(0.0, remaining_load - battery_to_load)
+    if action == "export":
+        battery_export = np.minimum(
+            inputs.export_kwh_per_slot,
+            np.maximum(0.0, new_soc - inputs.planning_min_kwh) * DEFAULT_EFFICIENCY,
+        )
+        new_soc = np.maximum(
+            inputs.planning_min_kwh, new_soc - battery_export / DEFAULT_EFFICIENCY
+        )
+        grid_export = grid_export + battery_export
+    return new_soc, grid_import, grid_export
+
+
 def simulate_home_i_detailed(inputs: PlannerInputs) -> List[SimulatedState]:
     states: List[SimulatedState] = []
     soc = max(inputs.hw_min_kwh, min(inputs.current_soc_kwh, inputs.max_capacity_kwh))
@@ -244,9 +331,45 @@ def _simulate_with_modes(modes: List[int], inputs: PlannerInputs) -> List[Simula
                 grid_export_kwh=grid_export,
                 cost_czk=cost,
                 mode=mode,
+                battery_action="charge" if mode == _HOME_UPS else "discharge",
             )
         )
 
+    return states
+
+
+def _simulate_with_actions(actions: List[str], inputs: PlannerInputs) -> List[SimulatedState]:
+    states: List[SimulatedState] = []
+    soc = max(inputs.hw_min_kwh, min(inputs.current_soc_kwh, inputs.max_capacity_kwh))
+
+    for i, action in enumerate(actions):
+        solar, load, price, export_price = _slot_forecast(inputs, i)
+        new_soc, grid_import, grid_export = _simulate_action(
+            soc, solar, load, inputs, action
+        )
+        cost = _slot_cost(
+            soc,
+            new_soc,
+            grid_import,
+            grid_export,
+            price,
+            export_price,
+            inputs.battery_wear_czk_per_kwh,
+        )
+        states.append(
+            SimulatedState(
+                interval_index=i,
+                soc_kwh=new_soc,
+                solar_kwh=solar,
+                load_kwh=load,
+                grid_import_kwh=grid_import,
+                grid_export_kwh=grid_export,
+                cost_czk=float(cost),
+                mode=_action_mode(action),
+                battery_action=action,
+            )
+        )
+        soc = new_soc
     return states
 
 
@@ -328,50 +451,76 @@ def _cost_to_go(
     grid: np.ndarray,
     floor_kwh: float,
     switch_cost: _SwitchCost,
-) -> List[Tuple[np.ndarray, np.ndarray]]:
+) -> List[Dict[str, np.ndarray]]:
     """Backward pass: cheapest cost from each slot boundary to the end.
 
-    One curve over the SoC grid per mode of the slot before the boundary, because
-    that mode decides whether the next slot pays for a switch.
+    One curve per previous action, because it determines box-mode switches and
+    the cost of entering/leaving HOLD at the next boundary.
     """
     n = len(inputs.intervals)
     wear = inputs.battery_wear_czk_per_kwh
     end_of_horizon = -_stored_energy_value(inputs) * grid
-    to_go: List[Tuple[np.ndarray, np.ndarray]] = [(end_of_horizon, end_of_horizon)] * (n + 1)
+    actions = [action for action in _ACTIONS if action in inputs.action_set]
+    to_go: List[Dict[str, np.ndarray]] = [
+        {action: end_of_horizon for action in actions} for _ in range(n + 1)
+    ]
 
     for i in range(n - 1, -1, -1):
         solar, load, price, export_price = _slot_forecast(inputs, i)
-        after_home, after_ups = to_go[i + 1]
+        candidates: Dict[str, np.ndarray] = {}
+        legal_home = np.zeros_like(grid, dtype=bool)
+        for action in actions:
+            if action == "charge" or _ups_required(inputs, i):
+                continue
+            new_soc, grid_import, grid_export = _simulate_action_array(
+                grid, solar, load, inputs, action
+            )
+            legal = new_soc >= floor_kwh - _ENERGY_EPS_KWH
+            legal_home |= legal
+            value = _slot_cost(
+                grid, new_soc, grid_import, grid_export, price, export_price, wear
+            ) + np.interp(new_soc, grid, to_go[i + 1][action])
+            candidates[action] = np.where(legal, value, np.inf)
 
-        new_soc, grid_import, grid_export = _simulate_interval_array(
-            grid, solar, load, inputs, _HOME_1
-        )
-        via_home = _slot_cost(
-            grid, new_soc, grid_import, grid_export, price, export_price, wear
-        ) + np.interp(new_soc, grid, after_home)
-        # Home 1 may not end a slot below the hard minimum, not even on its way
-        # back up: a battery that lingers down there hands control to the box.
-        # UPS never lowers the SoC, so a legal action always exists.
-        via_home[new_soc < floor_kwh - _ENERGY_EPS_KWH] = np.inf
-        if _ups_required(inputs, i):
-            via_home = np.full_like(via_home, np.inf)
+        if "charge" in actions:
+            new_soc, grid_import, grid_export = _simulate_action_array(
+                grid, solar, load, inputs, "charge"
+            )
+            value = _slot_cost(
+                grid, new_soc, grid_import, grid_export, price, export_price, wear
+            ) + np.interp(new_soc, grid, to_go[i + 1]["charge"])
+            if not _ups_allowed(inputs, i):
+                value = np.where(legal_home, np.inf, value)
+            candidates["charge"] = value
 
-        new_soc, grid_import, grid_export = _simulate_interval_array(
-            grid, solar, load, inputs, _HOME_UPS
-        )
-        via_ups = _slot_cost(
-            grid, new_soc, grid_import, grid_export, price, export_price, wear
-        ) + np.interp(new_soc, grid, after_ups)
-        if not _ups_allowed(inputs, i):
-            # Blocked for the breaker, except where Home 1 is illegal anyway.
-            via_ups = np.where(np.isinf(via_home), via_ups, np.inf)
-
-        to_go[i] = (
-            np.minimum(via_home, via_ups + switch_cost(_HOME_1, _HOME_UPS, price)),
-            np.minimum(via_home + switch_cost(_HOME_UPS, _HOME_1, price), via_ups),
-        )
+        prior_curves: Dict[str, np.ndarray] = {}
+        for previous in actions:
+            best = np.full_like(grid, np.inf)
+            for action, value in candidates.items():
+                transition = _transition_cost_for_inputs(
+                    previous, action, price, inputs, switch_cost
+                )
+                best = np.minimum(best, value + transition)
+            prior_curves[previous] = best
+        to_go[i] = prior_curves
 
     return to_go
+
+
+def _transition_cost_for_inputs(
+    previous: Optional[str],
+    action: str,
+    price: float,
+    inputs: PlannerInputs,
+    switch_cost: _SwitchCost,
+) -> float:
+    from_mode = inputs.current_mode if previous is None else _action_mode(previous)
+    cost = switch_cost(from_mode, _action_mode(action), price)
+    if (previous is None and action == "hold") or (
+        previous is not None and ((previous == "hold") != (action == "hold"))
+    ):
+        cost += inputs.bat_min_change_cost_czk
+    return cost
 
 
 @dataclass
@@ -379,6 +528,7 @@ class _PlannedSlot:
     """One slot of an optimized plan and what the optimizer knew when choosing it."""
 
     mode: int
+    action: str
     soc_before_kwh: float
     soc_after_kwh: float
     grid_charge_kwh: float
@@ -393,7 +543,7 @@ def _optimize_modes(
     floor_kwh: float,
     switch_cost: _SwitchCost = _switch_cost,
 ) -> List[_PlannedSlot]:
-    """Cheapest Home 1 / Home UPS sequence over the horizon for this forecast.
+    """Cheapest enabled action sequence over the horizon for this forecast.
 
     Dynamic programming over the SoC: backward over a grid to learn what each
     level is worth, then forward from the real SoC with the real physics, so
@@ -409,65 +559,84 @@ def _optimize_modes(
     if not np.isfinite(inputs.prices).all() or not np.isfinite(inputs.export_prices or 0.0).all():
         raise ValueError("Prices must be finite")
 
+    actions = [action for action in _ACTIONS if action in inputs.action_set]
     grid = _soc_grid(inputs, floor_kwh)
     to_go = _cost_to_go(inputs, grid, floor_kwh, switch_cost)
     wear = inputs.battery_wear_czk_per_kwh
     soc = max(inputs.hw_min_kwh, min(inputs.current_soc_kwh, inputs.max_capacity_kwh))
-    previous = inputs.current_mode
+    previous: Optional[str] = None
     slots: List[_PlannedSlot] = []
 
     for i in range(len(inputs.intervals)):
         solar, load, price, export_price = _slot_forecast(inputs, i)
-        after_home, after_ups = to_go[i + 1]
-
-        home_soc, home_import, home_export, _ = _simulate_interval(
-            soc, solar, load, price, inputs, _HOME_1
-        )
-        via_home: Optional[float] = None
-        if home_soc >= floor_kwh - _ENERGY_EPS_KWH and not _ups_required(inputs, i):
-            via_home = float(
-                _slot_cost(soc, home_soc, home_import, home_export, price, export_price, wear)
-                + np.interp(home_soc, grid, after_home)
+        candidates: List[Tuple[float, str, float, float, float]] = []
+        home_legal = False
+        for action in actions:
+            if action == "charge" or _ups_required(inputs, i):
+                continue
+            new_soc, grid_import, grid_export = _simulate_action(
+                soc, solar, load, inputs, action
             )
+            if new_soc < floor_kwh - _ENERGY_EPS_KWH:
+                continue
+            home_legal = True
+            total = float(
+                _slot_cost(soc, new_soc, grid_import, grid_export, price, export_price, wear)
+                + np.interp(new_soc, grid, to_go[i + 1][action])
+                + _transition_cost_for_inputs(previous, action, price, inputs, switch_cost)
+            )
+            candidates.append((total, action, new_soc, grid_import, grid_export))
 
-        ups_soc, ups_import, ups_export, _ = _simulate_interval(
-            soc, solar, load, price, inputs, _HOME_UPS
-        )
-        via_ups = float(
-            _slot_cost(soc, ups_soc, ups_import, ups_export, price, export_price, wear)
-            + np.interp(ups_soc, grid, after_ups)
-        )
+        if "charge" in actions:
+            new_soc, grid_import, grid_export = _simulate_action(
+                soc, solar, load, inputs, "charge"
+            )
+            if _ups_allowed(inputs, i) or not home_legal:
+                total = float(
+                    _slot_cost(soc, new_soc, grid_import, grid_export, price, export_price, wear)
+                    + np.interp(new_soc, grid, to_go[i + 1]["charge"])
+                    + _transition_cost_for_inputs(
+                        previous, "charge", price, inputs, switch_cost
+                    )
+                )
+                candidates.append((total, "charge", new_soc, grid_import, grid_export))
 
-        home_total = (
-            None if via_home is None else via_home + switch_cost(previous, _HOME_1, price)
+        if not candidates:
+            raise ValueError("No legal battery action for interval")
+        # Stable order keeps legacy ties on Home 1 (discharge) over Home UPS.
+        total, action, new_soc, selected_import, selected_export = min(
+            candidates, key=lambda item: (item[0], _ACTIONS.index(item[1]))
         )
-        ups_total = via_ups + switch_cost(previous, _HOME_UPS, price)
-        if home_total is not None and not _ups_allowed(inputs, i):
-            ups_total = float("inf")
+        mode = _action_mode(action)
 
-        if home_total is not None and ups_total >= home_total - _COST_TIE_EPS_CZK:
-            mode = _HOME_1
-            new_soc = home_soc
-        else:
-            mode = _HOME_UPS
-            new_soc = ups_soc
+        discharge_total: Optional[float] = None
+        charge_total: Optional[float] = None
+        for candidate_total, candidate_action, *_ in candidates:
+            if candidate_action == "discharge":
+                discharge_total = candidate_total
+            elif candidate_action == "charge":
+                charge_total = candidate_total
+        home1_extra = (
+            None if discharge_total is None or charge_total is None
+            else discharge_total - charge_total
+        )
 
         slots.append(
             _PlannedSlot(
                 mode=mode,
+                action=action,
                 soc_before_kwh=soc,
                 soc_after_kwh=new_soc,
                 grid_charge_kwh=(
-                    max(0.0, ups_import - max(0.0, load - solar)) if mode == _HOME_UPS else 0.0
+                    max(0.0, selected_import - max(0.0, load - solar))
+                    if action == "charge" else 0.0
                 ),
                 discharge_kwh=max(0.0, soc - new_soc),
-                home1_extra_cost_czk=(
-                    None if home_total is None else home_total - ups_total
-                ),
+                home1_extra_cost_czk=home1_extra,
             )
         )
         soc = new_soc
-        previous = mode
+        previous = action
 
     return slots
 
@@ -659,7 +828,8 @@ def plan_battery_schedule(inputs: PlannerInputs) -> PlannerResult:
 
         slots = _optimize_modes(inputs, inputs.planning_min_kwh)
         modes = [slot.mode for slot in slots]
-        states = _simulate_with_modes(modes, inputs)
+        actions = [slot.action for slot in slots]
+        states = _simulate_with_actions(actions, inputs)
 
         safety_min_kwh = inputs.hw_min_kwh * 0.95
         for state in states:
