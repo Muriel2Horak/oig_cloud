@@ -22,6 +22,7 @@ from ..types import (
 )
 from ..utils_common import parse_timeline_timestamp
 from .precedence_contract import PrecedenceLevel
+from .battery_hold import controller_for_sensor
 
 _async_track_time_interval: Optional[
     Callable[
@@ -305,6 +306,7 @@ async def auto_switch_watchdog_tick(sensor: Any, now: datetime) -> None:
 
     current_mode = get_current_box_mode(sensor)
     if current_mode == desired_mode:
+        await _apply_planned_battery_action(sensor, now, timeline)
         if desired_mode == "Home UPS":
             await ensure_ups_charge_current(sensor, now)
         return
@@ -323,6 +325,27 @@ async def auto_switch_watchdog_tick(sensor: Any, now: datetime) -> None:
     await ensure_current_mode(
         sensor, desired_mode, "watchdog enforcement", context=context
     )
+    await _apply_planned_battery_action(sensor, now, timeline)
+
+
+async def _apply_planned_battery_action(
+    sensor: Any, now: datetime, timeline: List[Dict[str, Any]]
+) -> None:
+    action = _planned_battery_action_for_time(sensor, now, timeline)
+    if action is None:
+        return
+    if action == "hold" and get_current_box_mode(sensor) != SERVICE_MODE_HOME_1:
+        return
+    controller = controller_for_sensor(sensor)
+    if controller is None:
+        return
+    if not getattr(sensor, "_battery_hold_recovered", False):
+        await controller.restore_after_restart()
+        sensor._battery_hold_recovered = True
+    current = sensor._get_current_battery_capacity()
+    maximum = sensor._get_max_battery_capacity()
+    soc_pct = current * 100.0 / maximum if current is not None and maximum else None
+    await controller.apply_action(action, soc_pct)
 
 
 def _entry_options(sensor: Any) -> Dict[str, Any]:
@@ -547,6 +570,24 @@ def get_planned_mode_for_time(
     # future (current partial interval dropped); fall back to the earliest known
     # mode so the watchdog still enforces it instead of giving up (None).
     return planned_mode if planned_mode is not None else first_mode
+
+
+def _planned_battery_action_for_time(
+    sensor: Any, reference_time: datetime, timeline: List[Dict[str, Any]]
+) -> Optional[str]:
+    """Return the battery action for the slot; older timelines have none."""
+    selected: Optional[str] = None
+    for interval in timeline:
+        timestamp = interval.get("time") or interval.get("timestamp")
+        if not timestamp:
+            continue
+        start = parse_timeline_timestamp(timestamp)
+        if start is None or start > reference_time:
+            break
+        action = interval.get("battery_action")
+        if isinstance(action, str):
+            selected = action.lower()
+    return selected
 
 
 def schedule_auto_switch_retry(sensor: Any, delay_seconds: float) -> None:

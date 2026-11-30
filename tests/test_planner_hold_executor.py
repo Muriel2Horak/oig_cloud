@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from custom_components.oig_cloud.battery_forecast.planning import auto_switch
+from custom_components.oig_cloud.battery_forecast.planning.battery_hold import (
+    BatteryHoldController,
+)
 
 
 @pytest.mark.asyncio
@@ -40,3 +43,96 @@ async def test_ups_watchdog_reapplies_configured_current_after_fmt(monkeypatch):
     # Same UPS stretch; transient box limit has recovered.
     assert await auto_switch.ensure_ups_charge_current(sensor, now + timedelta(seconds=30)) is True
     assert calls == [6, 125]
+
+
+@pytest.mark.asyncio
+async def test_hold_writes_ceil_soc_and_release_restores_persisted_floor(monkeypatch):
+    from custom_components.oig_cloud.battery_forecast.planning import battery_hold
+
+    writes = []
+    state = {"live": 21.0}
+    hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=lambda *a, **k: None))
+    entry = SimpleNamespace(data={}, options={"hold_write_timeout_seconds": 0})
+    controller = BatteryHoldController(hass, entry, "123")
+
+    async def write(_hass, _box, key, value, _service_data=None):
+        writes.append((key, value))
+        state["live"] = float(value)
+
+    monkeypatch.setattr(battery_hold.pc, "async_write", write)
+    monkeypatch.setattr(battery_hold.pc, "local_route_available", lambda *_a: True)
+    monkeypatch.setattr(
+        battery_hold.pc,
+        "read_proxy_number",
+        lambda *_args, **_kwargs: state["live"],
+    )
+
+    assert await controller.apply_action("hold", current_soc_pct=37.2) is True
+    assert writes == [("tbl_batt_prms_bat_min", 38)]
+    assert await controller.apply_action("discharge", current_soc_pct=37.2) is True
+    assert writes[-1] == ("tbl_batt_prms_bat_min", 21.0)
+    assert controller.user_floor_pct == 21.0
+
+
+@pytest.mark.asyncio
+async def test_unverified_hold_write_restores_floor_and_enters_cooldown(monkeypatch):
+    from custom_components.oig_cloud.battery_forecast.planning import battery_hold
+
+    writes = []
+    hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=lambda *a, **k: None))
+    entry = SimpleNamespace(data={}, options={"hold_write_timeout_seconds": 0, "hold_failure_cooldown_minutes": 60})
+    controller = BatteryHoldController(hass, entry, "123")
+
+    async def write(_hass, _box, key, value, _service_data=None):
+        writes.append((key, value))
+
+    monkeypatch.setattr(battery_hold.pc, "async_write", write)
+    monkeypatch.setattr(battery_hold.pc, "local_route_available", lambda *_a: True)
+    monkeypatch.setattr(battery_hold.pc, "read_proxy_number", lambda *_a, **_k: 21.0)
+
+    assert await controller.apply_action("hold", current_soc_pct=37) is False
+    assert writes == [("tbl_batt_prms_bat_min", 37), ("tbl_batt_prms_bat_min", 21.0)]
+    assert controller.active_target_pct is None
+    assert controller.capabilities_disabled is True
+
+
+def test_operator_bat_min_change_during_hold_updates_persisted_floor():
+    hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=lambda *a, **k: None))
+    entry = SimpleNamespace(
+        data={"_oig_battery_hold": {"user_floor_pct": 21, "active_target_pct": 38}},
+        options={},
+    )
+    controller = BatteryHoldController(hass, entry, "123")
+
+    assert controller.observe_live_floor(25) == 25
+    assert controller.active_target_pct == 38
+
+
+@pytest.mark.asyncio
+async def test_restart_restores_active_hold_to_persisted_floor(monkeypatch):
+    from custom_components.oig_cloud.battery_forecast.planning import battery_hold
+
+    writes = []
+    state = {"live": 38.0}
+    hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=lambda *a, **k: None))
+    entry = SimpleNamespace(
+        data={"_oig_battery_hold": {"user_floor_pct": 21, "active_target_pct": 38}},
+        options={"hold_write_timeout_seconds": 0},
+    )
+    controller = BatteryHoldController(hass, entry, "123")
+
+    async def write(_hass, _box, key, value, _service_data=None):
+        writes.append((key, value))
+        state["live"] = float(value)
+
+    monkeypatch.setattr(battery_hold.pc, "async_write", write)
+    monkeypatch.setattr(battery_hold.pc, "local_route_available", lambda *_a: True)
+    monkeypatch.setattr(
+        battery_hold.pc,
+        "read_proxy_number",
+        lambda *_args, **_kwargs: state["live"],
+    )
+
+    assert await controller.restore_after_restart() is True
+    assert writes == [("tbl_batt_prms_bat_min", 21.0)]
+    assert controller.active_target_pct is None

@@ -49,6 +49,7 @@ from ..timeline.planner import (
 )
 from ..types import CBB_MODE_NAMES, MIN_MODE_DURATION, CBBMode
 from . import auto_switch as auto_switch_module
+from .battery_hold import controller_for_sensor
 from . import mode_guard as mode_guard_module
 from .live_load import blend_live_load, live_load_enabled
 from .price_forecast_glue import async_apply_price_forecast
@@ -386,16 +387,21 @@ def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
         last_updated = getattr(state, "last_updated", None)
 
     entry = getattr(sensor, "_config_entry", None)
+    local_mode = entry is not None and _safe_configured_mode(entry) != DATA_SOURCE_CLOUD_ONLY
+    if local_mode:
+        controller = controller_for_sensor(sensor)
+        if controller is not None:
+            user_floor = controller.observe_live_floor(percent)
+            if controller.active_target_pct is not None and user_floor is not None:
+                percent = user_floor
+                reason_class = BAT_MIN_OK
     return BoxFloorSnapshot(
         entity_id=entity_id,
         percent=percent,
         reason_class=reason_class,
         raw_state=raw_state,
         last_updated=last_updated,
-        local_mode=(
-            entry is not None
-            and _safe_configured_mode(entry) != DATA_SOURCE_CLOUD_ONLY
-        ),
+        local_mode=local_mode,
     )
 
 
@@ -2083,6 +2089,10 @@ async def async_update(sensor: Any) -> None:  # noqa: C901
     try:
         now_aware = dt_util.now()
         bucket_start = _bucket_start(now_aware)
+
+        hold_controller = controller_for_sensor(sensor)
+        if hold_controller is not None and hold_controller.active_target_pct is not None:
+            await hold_controller.restore_after_restart()
 
         # Enforce single in-flight computation.
         if _should_skip_bucket(sensor, bucket_start):

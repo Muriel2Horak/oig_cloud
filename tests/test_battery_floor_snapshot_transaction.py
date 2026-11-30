@@ -481,6 +481,21 @@ async def test_capture_box_floor_snapshot_tolerates_config_entry_without_options
     assert snapshot.reason_class == forecast_update_module.BAT_MIN_OK
 
 
+async def test_active_hold_snapshot_uses_persisted_operator_floor(hass):
+    sensor = _PlannerSensor(hass, _local_only())
+    sensor._config_entry.data["_oig_battery_hold"] = {
+        "user_floor_pct": 21,
+        "active_target_pct": 38,
+    }
+    _set_floor(hass, "38")
+    await hass.async_block_till_done()
+
+    snapshot = forecast_update_module._capture_box_floor_snapshot(sensor)
+
+    assert snapshot.raw_state == "38"
+    assert snapshot.percent == 21
+
+
 async def test_stable_run_with_config_entry_without_options_still_commits(
     hass, planner_env
 ):
