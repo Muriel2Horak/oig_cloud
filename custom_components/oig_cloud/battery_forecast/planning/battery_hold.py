@@ -63,7 +63,9 @@ class BatteryHoldController:
         data[_STATE_KEY] = dict(self.state)
         manager = getattr(self.hass, "config_entries", None)
         update = getattr(manager, "async_update_entry", None)
-        if callable(update):
+        # Test doubles and partially initialized config entries can lack an ID;
+        # persist locally without asking Home Assistant to index such an entry.
+        if callable(update) and getattr(self.entry, "entry_id", None):
             update(self.entry, data=data)
         try:
             self.entry.data = data

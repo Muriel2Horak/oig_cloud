@@ -1535,7 +1535,8 @@ def _run_planner(
         battery_export_power_w: list[float] = []
         for i, mode in enumerate(guarded_modes):
             planned_mode = result.modes[i] if i < len(result.modes) else mode
-            planned_state = result.states[i] if i < len(result.states) else None
+            result_states = getattr(result, "states", ())
+            planned_state = result_states[i] if i < len(result_states) else None
             if mode == CBBMode.HOME_UPS.value:
                 action = "charge"
             elif planned_mode == CBBMode.HOME_UPS.value:

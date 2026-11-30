@@ -150,6 +150,7 @@ class _Spy:
 
 class _PlanResult:
     modes = ["HOME1"]
+    states = []
     decisions: list = []
     infeasible = False
     infeasible_reason = None
@@ -471,7 +472,7 @@ async def test_capture_box_floor_snapshot_tolerates_config_entry_without_options
     must not raise out of floor classification -- only ``local_mode``
     depends on it, and that is best-effort, not load-bearing."""
     sensor = _PlannerSensor(hass, _local_only())
-    sensor._config_entry = SimpleNamespace()  # no .options
+    sensor._config_entry = SimpleNamespace(data={})  # no .options
     _set_floor(hass, "15")
     await hass.async_block_till_done()
 
@@ -503,7 +504,7 @@ async def test_stable_run_with_config_entry_without_options_still_commits(
     must reach a normal commit, not abort silently into the outer
     except-and-log handler."""
     sensor = _PlannerSensor(hass, _local_only())
-    sensor._config_entry = SimpleNamespace()  # no .options
+    sensor._config_entry = SimpleNamespace(data={})  # no .options
     _set_floor(hass, "15")
     await hass.async_block_till_done()
 

@@ -768,9 +768,10 @@ def get_mode_switch_offset(
         return fallback
 
     try:
-        entry = sensor._hass.data.get(DOMAIN, {}).get(
-            sensor._config_entry.entry_id, {}
-        )  # pylint: disable=protected-access
+        entry_id = getattr(sensor._config_entry, "entry_id", None)  # pylint: disable=protected-access
+        if not entry_id:
+            return fallback
+        entry = sensor._hass.data.get(DOMAIN, {}).get(entry_id, {})
         service_shield = entry.get("service_shield")
         mode_tracker = getattr(service_shield, "mode_tracker", None)
         if not mode_tracker:
@@ -797,9 +798,10 @@ def get_service_shield(sensor: Any) -> Optional[Any]:
     if not sensor._hass or not sensor._config_entry:  # pylint: disable=protected-access
         return None
 
-    entry = sensor._hass.data.get(DOMAIN, {}).get(
-        sensor._config_entry.entry_id, {}
-    )  # pylint: disable=protected-access
+    entry_id = getattr(sensor._config_entry, "entry_id", None)  # pylint: disable=protected-access
+    if not entry_id:
+        return None
+    entry = sensor._hass.data.get(DOMAIN, {}).get(entry_id, {})
     return entry.get("service_shield")
 
 
