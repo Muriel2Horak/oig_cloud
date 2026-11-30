@@ -492,8 +492,10 @@ async def ensure_ups_charge_current(sensor: Any, now: datetime) -> bool:
             or (current is not None and abs(current - amps) < UPS_CHARGE_CAR_STEP_A)
         ):
             return False
-    elif sent in (since, (since, False)):
-        return False  # already written in this Home UPS stretch
+    # Re-evaluate on every watchdog tick, even after a write. The box can
+    # temporarily report a 6 A FMT limit and later return to the configured
+    # 125 A limit without leaving Home UPS; suppressing writes for the whole
+    # stretch would leave the transient value in place indefinitely.
     shield = get_service_shield(sensor)
     if shield is not None and (
         getattr(shield, "pending", None) or getattr(shield, "queue", None) or getattr(shield, "running", None)
