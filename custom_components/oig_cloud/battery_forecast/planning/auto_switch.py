@@ -362,7 +362,10 @@ def _export_manager(sensor: Any) -> Any:
         return None
     from ...const import DOMAIN
 
-    return hass.data.get(DOMAIN, {}).get(entry.entry_id, {}).get("battery_export")
+    entry_id = getattr(entry, "entry_id", None)
+    if not entry_id:
+        return None
+    return hass.data.get(DOMAIN, {}).get(entry_id, {}).get("battery_export")
 
 
 async def _stop_planned_export(sensor: Any, reason: str) -> None:
@@ -462,14 +465,18 @@ async def _start_planned_export(
 
 async def _release_hold_before_charge(sensor: Any) -> None:
     controller = controller_for_sensor(sensor)
-    if controller is None:
+    if controller is None or controller.active_target_pct is None:
         return
     if not getattr(sensor, "_battery_hold_recovered", False):
         if not await controller.restore_after_restart():
             return
         sensor._battery_hold_recovered = True
-    current = sensor._get_current_battery_capacity()
-    maximum = sensor._get_max_battery_capacity()
+    get_current = getattr(sensor, "_get_current_battery_capacity", None)
+    get_maximum = getattr(sensor, "_get_max_battery_capacity", None)
+    if not callable(get_current) or not callable(get_maximum):
+        return
+    current = get_current()
+    maximum = get_maximum()
     soc_pct = current * 100.0 / maximum if current is not None and maximum else None
     await controller.apply_action("charge", soc_pct)
 
