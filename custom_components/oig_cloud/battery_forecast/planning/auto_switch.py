@@ -643,6 +643,8 @@ async def ensure_ups_charge_current(sensor: Any, now: datetime) -> bool:
     if since is None or now - since < UPS_CHARGE_SETTLE:
         return False
     sent = getattr(sensor, "_ups_charge_sent_for", None)
+    if sent == (since, False) and getattr(sensor, "_ups_charge_sent_amps", None) == amps:
+        return False
     if car:
         last_at = getattr(sensor, "_ups_charge_car_sent_at", None)
         if sent == (since, True) and (
@@ -660,6 +662,7 @@ async def ensure_ups_charge_current(sensor: Any, now: datetime) -> bool:
     ):
         return False  # our own mode/charge steps are still running
     sensor._ups_charge_sent_for = (since, car)
+    sensor._ups_charge_sent_amps = amps
     if car:
         sensor._ups_charge_car_sent_at = now
     try:
