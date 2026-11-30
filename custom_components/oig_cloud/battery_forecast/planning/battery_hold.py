@@ -217,4 +217,9 @@ def controller_for_sensor(sensor: Any) -> BatteryHoldController | None:
     if controller is None:
         controller = BatteryHoldController(hass, entry, str(box_id), sensor=sensor)
         sensor._battery_hold_controller = controller
+    if not getattr(sensor, "_battery_hold_unload_registered", False):
+        register_unload = getattr(entry, "async_on_unload", None)
+        if callable(register_unload):
+            register_unload(controller.restore_after_restart)
+            sensor._battery_hold_unload_registered = True
     return controller
