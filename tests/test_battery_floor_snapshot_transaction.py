@@ -60,7 +60,7 @@ class _PlannerSensor:
         self._last_precompute_at = None
         self._side_effects_enabled = False
         self._box_id = BOX_ID
-        self._config_entry = SimpleNamespace(options=dict(options or {}))
+        self._config_entry = SimpleNamespace(options=dict(options or {}), data={})
         self.hass = hass
         self._hass = hass
         self.coordinator = SimpleNamespace(battery_forecast_data=None)
