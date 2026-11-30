@@ -50,6 +50,14 @@ CONF_BOILER_DEADLINE_TIME = "boiler_deadline_time"
 CONF_BOILER_PLANNING_HORIZON_HOURS = "boiler_planning_horizon_hours"
 CONF_BOILER_PLAN_SLOT_MINUTES = "boiler_plan_slot_minutes"
 
+# Planner HOLD/EXPORT options (kept default-off in config_registry).
+CONF_BATTERY_HOLD_PLANNING = "battery_hold_planning"
+CONF_BATTERY_EXPORT_PLANNING = "battery_export_planning"
+CONF_BAT_MIN_CHANGE_COST_CZK = "bat_min_change_cost_czk"
+CONF_HOLD_READBACK_TIMEOUT_SECONDS = "hold_readback_timeout_seconds"
+CONF_HOLD_COOLDOWN_MINUTES = "hold_cooldown_minutes"
+CONF_HOLD_MAX_BAT_MIN_WRITES_PER_HOUR = "hold_max_bat_min_writes_per_hour"
+
 CONF_BOILER_SETUP_MODE = "boiler_setup_mode"
 CONF_BOILER_BOX_ID = "boiler_box_id"
 CONF_BOILER_EFFECTIVE_POWER_W = "boiler_effective_power_w"

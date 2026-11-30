@@ -605,7 +605,13 @@
           "max_ups_price_czk": "Maximum UPS charging price (CZK/kWh)",
           "min_capacity_percent": "Minimum battery capacity (%)",
           "disable_planning_min_guard": "Disable planning minimum guard",
-          "target_capacity_percent": "Target battery capacity (%)"
+          "target_capacity_percent": "Target battery capacity (%)",
+          "battery_hold_planning": "Battery HOLD planning",
+          "battery_export_planning": "Battery export planning",
+          "bat_min_change_cost_czk": "Battery minimum change cost (CZK)",
+          "hold_readback_timeout_seconds": "Change readback timeout (s)",
+          "hold_cooldown_minutes": "Minimum change cooldown (min)",
+          "hold_max_bat_min_writes_per_hour": "Maximum minimum writes per hour"
         },
         "data_description": {
           "balancing_economic_threshold": "On days 5-7 after last balance, use this price threshold (typically 2.5 CZK/kWh)",
@@ -618,7 +624,13 @@
           "max_ups_price_czk": "Hard safety limit: never charge from grid if price is higher than this value",
           "min_capacity_percent": "If capacity drops below this value, charging starts",
           "disable_planning_min_guard": "Allows the planner to go below the planning minimum (more aggressive optimization)",
-          "target_capacity_percent": "Optimal capacity to charge to"
+          "target_capacity_percent": "Optimal capacity to charge to",
+          "battery_hold_planning": "Enables the HOLD action; off by default.",
+          "battery_export_planning": "Enables exporting battery energy to the grid; off by default.",
+          "bat_min_change_cost_czk": "Cost per minimum change. Flash wear is not yet characterized.",
+          "hold_readback_timeout_seconds": "Default 120 s; measured readback took 35–70 s.",
+          "hold_cooldown_minutes": "Minimum interval between battery-minimum changes.",
+          "hold_max_bat_min_writes_per_hour": "Limits battery-minimum writes to reduce wear."
         },
         "description": "{step}\n{progress}\n\n📖 **What this module does:**\nIntelligently optimizes home battery charging according to spot electricity prices and solar production forecast. Automatically charges during cheapest hours.\n\n🔧 **What is needed:**\n• ☀️ Solar forecast (must be enabled)\n• ⚡ Extended sensors (must be enabled)\n• 📈 Spot electricity prices\n\n⚠️ **Experimental feature** - may require fine-tuning of parameters\n\n⚠️ **This module is required for:**\n• 📊 Dashboard (web interface)",
         "title": "🔋 Battery Prediction Configuration"

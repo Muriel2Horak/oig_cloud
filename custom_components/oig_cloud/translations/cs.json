@@ -481,7 +481,13 @@
           "max_ups_price_czk": "Maximální cena pro nabíjení UPS (CZK/kWh)",
           "min_capacity_percent": "Minimální kapacita baterie (%)",
           "disable_planning_min_guard": "Vypnout ochranu plánovacího minima",
-          "target_capacity_percent": "Cílová kapacita baterie (%)"
+          "target_capacity_percent": "Cílová kapacita baterie (%)",
+          "battery_hold_planning": "Plánování držení baterie (HOLD)",
+          "battery_export_planning": "Plánování exportu z baterie",
+          "bat_min_change_cost_czk": "Cena změny minima baterie (Kč)",
+          "hold_readback_timeout_seconds": "Časový limit ověření změny (s)",
+          "hold_cooldown_minutes": "Pauza mezi změnami minima (min)",
+          "hold_max_bat_min_writes_per_hour": "Max. změn minima za hodinu"
         },
         "data_description": {
           "auto_mode_switch_enabled": "Pokud je zapnuto, integrace bude volat službu změny režimu (set_box_mode) automaticky podle vypočteného plánu.",
@@ -496,7 +502,13 @@
           "min_capacity_percent": "Pokud kapacita klesne pod tuto hodnotu, zahájí se nabíjení",
           "disable_planning_min_guard": "Povolí plánovači jít níž než plánovací minimum (agresivnější optimalizace)",
           "max_ups_price_czk": "Tvrdý bezpečnostní limit: ze sítě se nikdy nenabíjí, pokud je cena vyšší",
-          "target_capacity_percent": "Optimální kapacita, na kterou se nabíjí"
+          "target_capacity_percent": "Optimální kapacita, na kterou se nabíjí",
+          "battery_hold_planning": "Povolí akci HOLD; ve výchozím stavu vypnuto.",
+          "battery_export_planning": "Povolí export energie z baterie do sítě; ve výchozím stavu vypnuto.",
+          "bat_min_change_cost_czk": "Náklad jedné změny minima v Kč. Opotřebení paměti flash zatím není změřeno.",
+          "hold_readback_timeout_seconds": "Výchozí 120 s; naměřené načtení zpět trvalo 35–70 s.",
+          "hold_cooldown_minutes": "Minimální odstup mezi změnami minima baterie.",
+          "hold_max_bat_min_writes_per_hour": "Omezení počtu zápisů do minima baterie kvůli životnosti."
         },
         "description": "{step}\n{progress}\n\n📖 **Co tento modul dělá:**\nInteligentně optimalizuje nabíjení domácí baterie podle spotových cen elektřiny a předpovědi solární výroby. Automaticky se nabíjí v nejlevnějších hodinách.\n\n🔧 **Co je potřeba:**\n• ☀️ Solární předpověď (musí být zapnutá)\n• ⚡ Rozšířené senzory (musí být zapnuté)\n• 📈 Spotové ceny elektřiny\n\n⚠️ **Experimentální funkce** - může vyžadovat jemné doladění parametrů\n\n⚠️ **Tento modul je vyžadován pro:**\n• 📊 Dashboard (webové rozhraní)",
         "title": "🔋 Konfigurace predikce baterie"

@@ -343,6 +343,19 @@ _register(
           max=10.0, step=0.1),
     Field("ups_opportunistic_charge_rate_kw", "battery", float, default=2.8, min=0.5,
           max=10.0, step=0.1),
+    # Planner actions remain opt-in. Flash wear is not yet characterized, so
+    # bat_min movement is priced conservatively and writes are rate-limited.
+    Field("battery_hold_planning", "battery", bool, default=False),
+    Field("battery_export_planning", "battery", bool, default=False),
+    Field("bat_min_change_cost_czk", "battery", float, default=0.0, min=0.0,
+          max=1000.0, step=0.1),
+    # Box readback was measured at 35–70 seconds; 120 seconds allows headroom.
+    Field("hold_readback_timeout_seconds", "battery", int, default=120, min=70,
+          max=600, step=1),
+    Field("hold_cooldown_minutes", "battery", int, default=60, min=0,
+          max=1440, step=1),
+    Field("hold_max_bat_min_writes_per_hour", "battery", int, default=4,
+          min=1, max=60, step=1),
 )
 
 # --- section: solar ---------------------------------------------------------
