@@ -22,7 +22,7 @@ import importlib
 import json
 import logging
 import os
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime
 from typing import Any
 
@@ -85,20 +85,53 @@ def _build_planner_inputs(
     cfg = dict(defaults)
     cfg.update(config_overrides or {})
     n = len(prices)
-    return PlannerInputs(
-        current_soc_kwh=soc_start_kwh,
-        max_capacity_kwh=float(cfg["max_capacity_kwh"]),
-        hw_min_kwh=float(cfg["hw_min_kwh"]),
-        planning_min_percent=float(cfg["planning_min_percent"]),
-        charge_rate_kw=float(cfg["charge_rate_kw"]),
-        intervals=[{"index": i} for i in range(n)],
-        prices=list(prices),
-        solar_forecast=list(solar),
-        load_forecast=list(consumption),
-        battery_wear_czk_per_kwh=float(
+    # The simulator exposes the action/capability inputs used by newer planner
+    # implementations, while remaining compatible with older PlannerInputs.
+    # Cloud-only defaults intentionally retain the legacy two-action plan.
+    local_proxy_control = cfg.get("local_proxy_control", False) or cfg.get(
+        "data_source_mode"
+    ) == "local"
+    hold_enabled = bool(cfg.get("battery_hold_planning", False) and local_proxy_control)
+    export_enabled = bool(
+        cfg.get("battery_export_planning", False)
+        and float(cfg.get("proxy_export_limit_w", 0) or 0) > 0
+    )
+    optional_inputs = {
+        "action_set": ["discharge", "charge"]
+        + (["hold"] if hold_enabled else [])
+        + (["export"] if export_enabled else []),
+        "proxy_export_limit_w": float(cfg.get("proxy_export_limit_w", 0) or 0),
+        "export_limit_w": float(cfg.get("proxy_export_limit_w", 0) or 0),
+        # Boundary changes use a small positive default to avoid noisy bat_min
+        # writes; callers may set it to zero to disable that penalty.
+        "bat_min_change_cost_czk": float(cfg.get("bat_min_change_cost_czk", 0.0)),
+    }
+    supported = {item.name for item in fields(PlannerInputs)}
+    planner_values = {
+        "current_soc_kwh": soc_start_kwh,
+        "max_capacity_kwh": float(cfg["max_capacity_kwh"]),
+        "hw_min_kwh": float(cfg["hw_min_kwh"]),
+        "planning_min_percent": float(cfg["planning_min_percent"]),
+        "charge_rate_kw": float(cfg["charge_rate_kw"]),
+        "intervals": [{"index": i} for i in range(n)],
+        "prices": list(prices),
+        "solar_forecast": list(solar),
+        "load_forecast": list(consumption),
+        "battery_wear_czk_per_kwh": float(
             cfg.get("battery_wear_czk_per_kwh", DEFAULT_BOILER_BATTERY_CYCLE_COST)
         ),
+    }
+    planner_values.update(
+        {key: value for key, value in optional_inputs.items() if key in supported}
     )
+    inputs = PlannerInputs(**planner_values)
+    # Preserve the complete simulator passthrough on the input object for
+    # optimizer implementations that consume these dynamically before their
+    # dataclass contract is extended.
+    for key, value in optional_inputs.items():
+        if key not in supported:
+            setattr(inputs, key, value)
+    return inputs
 
 
 def _planner_result_to_response(inputs: PlannerInputs, preset_id: str | None) -> dict[str, Any]:

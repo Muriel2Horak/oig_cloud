@@ -20,6 +20,7 @@ from ..economic_planner import (
 )
 from ..types import (
     CBB_MODE_HOME_II,
+    CBB_MODE_HOME_I,
     CBB_MODE_HOME_III,
     CBB_MODE_HOME_UPS,
     CBB_MODE_NAMES,
@@ -37,6 +38,13 @@ _UPS_REASON_TEXTS: Dict[str, str] = {
     REASON_EV_ON_BACKUP: "UPS kvůli nabíjení auta na záložním výstupu",
 }
 
+_ACTION_REASON_CODES = {
+    "discharge": "BATTERY_ACTION_DISCHARGE",
+    "charge": "BATTERY_ACTION_CHARGE",
+    "hold": "BATTERY_ACTION_HOLD",
+    "export": "BATTERY_ACTION_EXPORT",
+}
+
 
 def build_planner_timeline(
     *,
@@ -52,6 +60,7 @@ def build_planner_timeline(
     home_charge_rate_kw: float,
     log_rate_limited: Optional[Any] = None,
     solar_reduction_kwh: Optional[List[float]] = None,
+    battery_actions: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Build timeline in legacy format from planner modes.
 
@@ -88,8 +97,18 @@ def build_planner_timeline(
 
         load_kwh = load_forecast[i] if i < len(load_forecast) else 0.125
 
+        action = battery_actions[i] if battery_actions and i < len(battery_actions) else None
+        # HOLD and EXPORT are battery actions while the inverter remains in Home 1.
+        # Until the interval simulator models these separately, use Home 1 physics.
+        box_mode = (
+            CBB_MODE_HOME_I
+            if action in {"discharge", "hold", "export"}
+            else CBB_MODE_HOME_UPS
+            if action == "charge"
+            else mode
+        )
         res = simulate_interval(
-            mode=mode,
+            mode=box_mode,
             solar_kwh=solar_kwh,
             load_kwh=load_kwh,
             battery_soc_kwh=soc,
@@ -111,8 +130,18 @@ def build_planner_timeline(
                 "timestamp": ts_str,
                 "battery_soc": round(soc, 6),
                 "battery_capacity_kwh": round(soc, 6),
-                "mode": int(mode),
-                "mode_name": CBB_MODE_NAMES.get(int(mode), "HOME I"),
+                "mode": int(box_mode),
+                "mode_name": CBB_MODE_NAMES.get(int(box_mode), "HOME I"),
+                **(
+                    {
+                        "battery_action": action,
+                        "battery_action_reason_code": _ACTION_REASON_CODES.get(
+                            action, "BATTERY_ACTION_UNKNOWN"
+                        ),
+                    }
+                    if action
+                    else {}
+                ),
                 "solar_kwh": round(solar_kwh, 6),
                 "load_kwh": round(load_kwh, 6),
                 "grid_import": round(res.grid_import_kwh, 6),
