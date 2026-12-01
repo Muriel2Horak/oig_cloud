@@ -118,6 +118,10 @@ def _optional_list(values: Any) -> list[float] | None:
     return None if values is None else list(values)
 
 
+def _list_or_empty(values: Any) -> list[float]:
+    return list(values) if values else []
+
+
 def _build_planner_inputs(
     series: _SimSeries,
     soc_start_kwh: float,
@@ -167,7 +171,7 @@ def _planner_result_to_response(inputs: PlannerInputs, preset_id: str | None) ->
         "horizon_intervals": len(inputs.intervals),
         "interval_minutes": 15,
         "prices": list(inputs.prices),
-        "export_prices": _optional_list(inputs.export_prices) or [],
+        "export_prices": _list_or_empty(inputs.export_prices),
         "timeline": timeline,
         "summary": {
             "total_cost_czk": round(result.total_cost, 4),
