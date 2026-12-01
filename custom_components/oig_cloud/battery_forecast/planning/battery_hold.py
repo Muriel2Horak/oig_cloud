@@ -9,6 +9,10 @@ The executor remembers the operator's own bat_min (the user floor) and always
 returns to it. Its state lives in its own store, saved only when it changes:
 the config entry would rewrite core.config_entries and run the update listener
 on every write.
+
+One write at a time: the auto-switch ticks every 30 s and a readback takes up
+to two minutes, so overlapping ticks once spent the hourly write limit on
+targets chasing a falling SoC (1. 12. 2026). A HOLD in place keeps its target.
 """
 
 from __future__ import annotations
@@ -74,6 +78,9 @@ class BatteryHoldController:
         legacy = (getattr(entry, "data", None) or {}).get(_LEGACY_ENTRY_KEY, {})
         self.state: dict[str, Any] = dict(legacy) if isinstance(legacy, dict) else {}
         self.recovered = False
+        self._write_lock = asyncio.Lock()
+        # Value being written now; never mistaken for the operator floor.
+        self._pending_target: Optional[float] = None
 
     # -- state -------------------------------------------------------------
 
@@ -125,8 +132,8 @@ class BatteryHoldController:
         if live_pct is None or not 0 < float(live_pct) < 100:
             return self.user_floor_pct
         live_pct = float(live_pct)
-        target = self.active_target_pct
-        if target is None or not math.isclose(live_pct, target, abs_tol=0.01):
+        ours = [t for t in (self.active_target_pct, self._pending_target) if t is not None]
+        if not any(math.isclose(live_pct, t, abs_tol=0.01) for t in ours):
             self._set("user_floor_pct", live_pct)
         return self.user_floor_pct
 
@@ -136,6 +143,8 @@ class BatteryHoldController:
     def _target_for(self, action: str, floor: float, soc_pct: Optional[float]) -> Optional[float]:
         if str(action).lower() != "hold":
             return float(floor)
+        if self.active_target_pct is not None:
+            return max(float(floor), self.active_target_pct)
         if soc_pct is None or self.capabilities_disabled:
             return None
         return max(float(floor), float(min(_MAX_HOLD_TARGET_PCT, math.ceil(float(soc_pct)))))
@@ -145,6 +154,13 @@ class BatteryHoldController:
     async def _write_verified(self, value: float) -> bool:
         if not pc.local_route_available(self.hass, self.entry):
             raise RuntimeError("local proxy control route is unavailable")
+        self._pending_target = float(value)
+        try:
+            return await self._await_readback(value)
+        finally:
+            self._pending_target = None
+
+    async def _await_readback(self, value: float) -> bool:
         await pc.async_write(self.hass, self.box_id, _BAT_MIN_KEY, value, {})
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._option(
@@ -212,6 +228,13 @@ class BatteryHoldController:
 
     async def apply_action(self, action: str, current_soc_pct: Optional[float]) -> bool:
         """Apply the HOLD target, or release to the remembered operator floor."""
+        if self._write_lock.locked():
+            _LOGGER.debug("HOLD %s skipped: a bat_min write is still being verified", action)
+            return False
+        async with self._write_lock:
+            return await self._apply_action(action, current_soc_pct)
+
+    async def _apply_action(self, action: str, current_soc_pct: Optional[float]) -> bool:
         if not pc.local_route_available(self.hass, self.entry):
             _LOGGER.warning("HOLD skipped because local proxy control is unavailable")
             return False
@@ -231,6 +254,10 @@ class BatteryHoldController:
 
     async def restore_after_restart(self) -> bool:
         """Once after start: return an interrupted HOLD to the saved floor."""
+        async with self._write_lock:
+            return await self._restore_after_restart()
+
+    async def _restore_after_restart(self) -> bool:
         await self.async_load()
         target, floor = self.active_target_pct, self.user_floor_pct
         if target is None or floor is None:

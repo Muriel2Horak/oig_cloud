@@ -201,3 +201,72 @@ async def test_restart_recovery_runs_once(monkeypatch):
     assert await controller.async_recover_once() is True
     assert writes == [21.0, 56], "a later recovery call must not release the new HOLD"
     assert controller.active_target_pct == 56
+
+
+def _hold_controller(monkeypatch, live, writes, *, release=None, options=None):
+    from custom_components.oig_cloud.battery_forecast.planning import battery_hold
+
+    hass = SimpleNamespace()
+    entry = SimpleNamespace(data={}, options={"hold_readback_timeout_seconds": 5, **(options or {})})
+    controller = BatteryHoldController(hass, entry, "123", store=_RecordingStore())
+
+    async def write(_hass, _box, key, value, _service_data=None):
+        writes.append(value)
+        if release is not None:
+            await release.wait()
+        live["value"] = float(value)
+
+    monkeypatch.setattr(battery_hold.pc, "async_write", write)
+    monkeypatch.setattr(battery_hold.pc, "local_route_available", lambda *_a: True)
+    monkeypatch.setattr(battery_hold.pc, "read_proxy_number", lambda *_a, **_k: live["value"])
+    return controller
+
+
+@pytest.mark.asyncio
+async def test_ticks_during_an_unverified_write_do_not_write_again(monkeypatch):
+    """1. 12. 2026: four writes in one minute spent the hourly limit."""
+    import asyncio
+
+    writes, live, release = [], {"value": 20.0}, asyncio.Event()
+    controller = _hold_controller(monkeypatch, live, writes, release=release)
+
+    first = asyncio.create_task(controller.apply_action("hold", current_soc_pct=31))
+    await asyncio.sleep(0)
+    assert await controller.apply_action("hold", current_soc_pct=30) is False
+    assert await controller.apply_action("hold", current_soc_pct=30) is False
+    release.set()
+
+    assert await first is True
+    assert writes == [31]
+    assert controller.active_target_pct == 31
+    assert controller.capabilities_disabled is False
+
+
+@pytest.mark.asyncio
+async def test_a_hold_in_place_keeps_its_target_while_soc_falls(monkeypatch):
+    writes, live = [], {"value": 20.0}
+    controller = _hold_controller(monkeypatch, live, writes)
+
+    assert await controller.apply_action("hold", current_soc_pct=31) is True
+    assert await controller.apply_action("hold", current_soc_pct=30) is True
+    assert await controller.apply_action("hold", current_soc_pct=29.4) is True
+
+    assert writes == [31]
+    assert controller.active_target_pct == 31
+
+
+@pytest.mark.asyncio
+async def test_the_value_being_written_is_not_learned_as_the_operator_floor(monkeypatch):
+    import asyncio
+
+    writes, live, release = [], {"value": 20.0}, asyncio.Event()
+    controller = _hold_controller(monkeypatch, live, writes, release=release)
+
+    task = asyncio.create_task(controller.apply_action("hold", current_soc_pct=31))
+    await asyncio.sleep(0)
+    # The box already reports the new value before the readback loop sees it.
+    assert controller.observe_live_floor(31) == 20.0
+    release.set()
+    assert await task is True
+    assert controller.observe_live_floor(31) == 20.0
+    assert controller.user_floor_pct == 20.0
