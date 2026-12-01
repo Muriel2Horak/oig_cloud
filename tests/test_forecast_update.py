@@ -470,7 +470,7 @@ async def test_async_update_happy_path(monkeypatch):
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [{"battery_capacity_kwh": 4.0}],
     )
     monkeypatch.setattr(
@@ -591,7 +591,7 @@ async def test_async_update_planner_options(monkeypatch, disable_guard, expected
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [{"battery_capacity_kwh": 4.0}],
     )
     monkeypatch.setattr(

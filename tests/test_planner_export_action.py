@@ -11,7 +11,8 @@ from custom_components.oig_cloud.api import planning_api
 from custom_components.oig_cloud.battery_forecast.planning import auto_switch
 from custom_components.oig_cloud.battery_forecast.planning import forecast_update
 from custom_components.oig_cloud.battery_forecast.timeline.planner import (
-    build_planner_timeline,
+    SlotActions,
+    build_action_timeline,
 )
 from custom_components.oig_cloud.const import DOMAIN
 
@@ -65,14 +66,12 @@ def test_export_action_is_only_available_when_enabled() -> None:
 
 def test_simulator_wires_prices_costs_and_slot_limited_capabilities() -> None:
     common = dict(
-        prices=[1.0],
-        solar=[0.0],
-        consumption=[0.0],
         soc_start_kwh=5.0,
         defaults={"max_capacity_kwh": 10.0, "hw_min_kwh": 1.0,
                   "planning_min_percent": 20.0, "charge_rate_kw": 2.6},
     )
     cloud = planning_api._build_planner_inputs(
+        planning_api._SimSeries([1.0], [0.0], [0.0]),
         **common,
         config_overrides={
             "battery_hold_planning": True,
@@ -83,6 +82,7 @@ def test_simulator_wires_prices_costs_and_slot_limited_capabilities() -> None:
     assert cloud.action_set == {"discharge", "charge"}
 
     local = planning_api._build_planner_inputs(
+        planning_api._SimSeries([1.0], [0.0], [0.0], export_prices=[8.0]),
         **common,
         config_overrides={
             "control_via_proxy": True,
@@ -92,7 +92,6 @@ def test_simulator_wires_prices_costs_and_slot_limited_capabilities() -> None:
             "proxy_export_limit_w": 4000,
             "bat_min_change_cost_czk": 0.3,
         },
-        export_prices=[8.0],
     )
     assert local.action_set == {"discharge", "charge", "hold", "export"}
     assert local.export_kwh_per_slot == pytest.approx(1.0)
@@ -254,7 +253,7 @@ def test_export_plan_exposes_battery_export_energy_separately_from_pv() -> None:
 
 
 def test_timeline_simulates_hold_and_bounded_export_actions() -> None:
-    timeline = build_planner_timeline(
+    timeline = build_action_timeline(
         modes=[ep._HOME_1, ep._HOME_1],
         spot_prices=[
             {"time": "2026-11-30T12:00:00+00:00", "price": 2.0},
@@ -271,9 +270,7 @@ def test_timeline_simulates_hold_and_bounded_export_actions() -> None:
         hw_min_capacity=1.0,
         efficiency=DEFAULT_EFFICIENCY,
         home_charge_rate_kw=2.6,
-        battery_actions=["hold", "export"],
-        battery_export_power_w=[0.0, 2000.0],
-        planning_min_capacity=4.0,
+        slot_actions=SlotActions(["hold", "export"], [0.0, 2000.0], 4.0),
     )
 
     assert timeline[0]["battery_action"] == "hold"

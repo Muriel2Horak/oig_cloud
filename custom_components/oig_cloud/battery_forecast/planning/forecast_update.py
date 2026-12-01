@@ -46,6 +46,8 @@ from ..timeline.planner import (
     add_decision_reasons_to_timeline,
     attach_home1_extra_costs,
     attach_planner_reasons,
+    SlotActions,
+    build_action_timeline,
     build_planner_timeline,
 )
 from ..types import CBB_MODE_NAMES, MIN_MODE_DURATION, CBBMode
@@ -387,8 +389,7 @@ def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
         percent, reason_class = _classify_proxy_bat_min_raw(raw_state)
         last_updated = getattr(state, "last_updated", None)
 
-    entry = getattr(sensor, "_config_entry", None)
-    local_mode = entry is not None and _safe_configured_mode(entry) != DATA_SOURCE_CLOUD_ONLY
+    local_mode = _entry_is_local(getattr(sensor, "_config_entry", None))
     if local_mode:
         percent, reason_class = _operator_floor(sensor, percent, reason_class)
     return BoxFloorSnapshot(
@@ -399,6 +400,10 @@ def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
         last_updated=last_updated,
         local_mode=local_mode,
     )
+
+
+def _entry_is_local(entry: Any) -> bool:
+    return entry is not None and _safe_configured_mode(entry) != DATA_SOURCE_CLOUD_ONLY
 
 
 def _operator_floor(
@@ -1604,7 +1609,7 @@ def _run_planner(
         battery_actions, battery_export_power_w = _battery_action_rows(
             guarded_modes, result, enabled_actions
         )
-        timeline = build_planner_timeline(
+        timeline = build_action_timeline(
             modes=guarded_modes,
             spot_prices=spot_prices,
             export_prices=export_prices,
@@ -1620,9 +1625,7 @@ def _run_planner(
                 max(0.0, float(raw) - float(adjusted))
                 for raw, adjusted in zip(solar_kwh_list, planner_solar)
             ],
-            battery_actions=battery_actions,
-            battery_export_power_w=battery_export_power_w,
-            planning_min_capacity=planning_min_kwh,
+            slot_actions=SlotActions(battery_actions, battery_export_power_w, planning_min_kwh),
         )
         attach_planner_reasons(timeline, result.decisions)
         attach_home1_extra_costs(timeline, getattr(result, "home1_extra_costs", []))

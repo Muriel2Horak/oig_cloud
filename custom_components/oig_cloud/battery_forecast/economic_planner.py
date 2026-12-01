@@ -163,6 +163,11 @@ def _action_mode(action: str) -> int:
     return _HOME_UPS if action == "charge" else _HOME_1
 
 
+def _mode_action(mode: int) -> str:
+    """The battery action a two-mode plan slot stands for."""
+    return "charge" if mode == _HOME_UPS else "discharge"
+
+
 def _simulate_action(
     soc: float,
     solar: float,
@@ -331,7 +336,7 @@ def _simulate_with_modes(modes: List[int], inputs: PlannerInputs) -> List[Simula
                 grid_export_kwh=grid_export,
                 cost_czk=cost,
                 mode=mode,
-                battery_action="charge" if mode == _HOME_UPS else "discharge",
+                battery_action=_mode_action(mode),
             )
         )
 

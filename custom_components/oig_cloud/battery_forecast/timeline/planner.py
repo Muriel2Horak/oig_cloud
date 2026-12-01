@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from homeassistant.util import dt as dt_util
 
@@ -48,6 +49,207 @@ _ACTION_REASON_CODES = {
 }
 
 
+@dataclass(frozen=True)
+class SlotActions:
+    """Per-slot battery actions of the plan (HOLD/EXPORT run in box mode Home 1)."""
+
+    actions: List[str] = field(default_factory=list)
+    export_power_w: List[float] = field(default_factory=list)
+    planning_min_kwh: float = 0.0
+
+    def at(self, i: int) -> Tuple[Optional[str], float]:
+        action = self.actions[i] if i < len(self.actions) else None
+        power = self.export_power_w[i] if i < len(self.export_power_w) else 0.0
+        return action, max(0.0, float(power or 0.0))
+
+
+@dataclass(frozen=True)
+class _Battery:
+    max_capacity: float
+    hw_min: float
+    efficiency: float
+    charge_rate_15min: float
+
+
+@dataclass(frozen=True)
+class _SlotFlow:
+    soc: float
+    grid_import: float
+    grid_export: float
+    solar_charge: float = 0.0
+    grid_charge: float = 0.0
+    battery_export: float = 0.0
+
+
+def _home1_after_solar(soc: float, solar: float, load: float, battery: _Battery) -> _SlotFlow:
+    """PV covers the load, its surplus charges the battery; the rest of the load is
+    left as ``grid_import`` for the caller to cover (battery or grid)."""
+    solar_to_load = min(solar, load)
+    surplus = max(0.0, solar - solar_to_load)
+    room = max(0.0, (battery.max_capacity - soc) / DEFAULT_CHARGE_EFFICIENCY)
+    solar_charge = min(surplus, room)
+    return _SlotFlow(
+        soc=min(battery.max_capacity, soc + solar_charge * DEFAULT_CHARGE_EFFICIENCY),
+        grid_import=max(0.0, load - solar_to_load),
+        grid_export=max(0.0, surplus - solar_charge),
+        solar_charge=solar_charge,
+    )
+
+
+def _export_slot(
+    soc: float, solar: float, load: float, battery: _Battery, planned_kwh: float, floor: float
+) -> _SlotFlow:
+    """Home 1 physics, then battery energy to the grid, never below the floor."""
+    after = _home1_after_solar(soc, solar, load, battery)
+    to_load = min(after.grid_import, max(0.0, after.soc - battery.hw_min) * DEFAULT_EFFICIENCY)
+    after_load = max(battery.hw_min, after.soc - to_load / DEFAULT_EFFICIENCY)
+    exported = min(planned_kwh, max(0.0, after_load - floor) * DEFAULT_EFFICIENCY)
+    return _SlotFlow(
+        soc=max(floor, after_load - exported / DEFAULT_EFFICIENCY),
+        grid_import=max(0.0, after.grid_import - to_load),
+        grid_export=after.grid_export + exported,
+        solar_charge=after.solar_charge,
+        battery_export=exported,
+    )
+
+
+def _mode_slot(mode: int, soc: float, solar: float, load: float, battery: _Battery) -> _SlotFlow:
+    res = simulate_interval(
+        mode=mode,
+        solar_kwh=solar,
+        load_kwh=load,
+        battery_soc_kwh=soc,
+        capacity_kwh=battery.max_capacity,
+        hw_min_capacity_kwh=battery.hw_min,
+        charge_efficiency=battery.efficiency,
+        discharge_efficiency=battery.efficiency,
+        home_charge_rate_kwh_15min=battery.charge_rate_15min,
+    )
+    return _SlotFlow(
+        soc=res.new_soc_kwh,
+        grid_import=res.grid_import_kwh,
+        grid_export=res.grid_export_kwh,
+        solar_charge=res.solar_charge_kwh,
+        grid_charge=res.grid_charge_kwh,
+    )
+
+
+def _simulate_slot(
+    mode: int, action: Optional[str], export_power_w: float, soc: float,
+    solar: float, load: float, battery: _Battery, floor: float,
+) -> Tuple[int, _SlotFlow]:
+    """(box mode, flows) of one slot: HOLD and EXPORT are Home 1 with their own physics."""
+    if action == "hold":
+        # The grid covers the load; only PV surplus moves the SoC.
+        return CBB_MODE_HOME_I, _home1_after_solar(soc, solar, load, battery)
+    if action == "export":
+        return CBB_MODE_HOME_I, _export_slot(soc, solar, load, battery, export_power_w / 4000.0, floor)
+    box_mode = {"discharge": CBB_MODE_HOME_I, "charge": CBB_MODE_HOME_UPS}.get(action or "", mode)
+    return box_mode, _mode_slot(box_mode, soc, solar, load, battery)
+
+
+def _slot_prices(
+    spot_prices: List[Dict[str, Any]], export_prices: List[Dict[str, Any]], i: int
+) -> Tuple[str, float, float]:
+    ts_str = str(spot_prices[i].get("time", ""))
+    spot_price = float(spot_prices[i].get("price", 0.0) or 0.0)
+    export_price = float(export_prices[i].get("price", 0.0) or 0.0) if i < len(export_prices) else 0.0
+    return ts_str, spot_price, export_price
+
+
+def _slot_solar(
+    ts_str: str,
+    solar_forecast: Dict[str, Any],
+    log_rate_limited: Optional[Any],
+    reduction_kwh: float,
+) -> float:
+    try:
+        ts = datetime.fromisoformat(ts_str)
+        if ts.tzinfo is None:
+            ts = dt_util.as_local(ts)
+        solar_kwh = get_solar_for_timestamp(ts, solar_forecast, log_rate_limited=log_rate_limited)
+    except Exception:
+        solar_kwh = 0.0
+    return max(0.0, solar_kwh - reduction_kwh)
+
+
+def _timeline_row(
+    ts_str: str, box_mode: int, action: Optional[str], flow: _SlotFlow,
+    solar_kwh: float, load_kwh: float, prices: Tuple[float, float],
+) -> Dict[str, Any]:
+    spot_price, export_price = prices
+    row: Dict[str, Any] = {
+        "time": ts_str,
+        "timestamp": ts_str,
+        "battery_soc": round(flow.soc, 6),
+        "battery_capacity_kwh": round(flow.soc, 6),
+        "mode": int(box_mode),
+        "mode_name": CBB_MODE_NAMES.get(int(box_mode), "HOME I"),
+        "solar_kwh": round(solar_kwh, 6),
+        "load_kwh": round(load_kwh, 6),
+        "grid_import": round(flow.grid_import, 6),
+        "grid_export": round(flow.grid_export, 6),
+        "grid_net": round(flow.grid_import - flow.grid_export, 6),
+        "spot_price": round(spot_price, 6),
+        "spot_price_czk": round(spot_price, 6),
+        "export_price_czk": round(export_price, 6),
+        "net_cost": round(flow.grid_import * spot_price - flow.grid_export * export_price, 6),
+        "solar_charge_kwh": round(max(0.0, flow.solar_charge), 6),
+        "grid_charge_kwh": round(max(0.0, flow.grid_charge), 6),
+    }
+    if action:
+        row["battery_action"] = action
+        row["battery_action_reason_code"] = _ACTION_REASON_CODES.get(action, "BATTERY_ACTION_UNKNOWN")
+        row["battery_export_power_w"] = round(flow.battery_export * 4000.0, 3)
+    return row
+
+
+def build_action_timeline(
+    *,
+    modes: List[int],
+    spot_prices: List[Dict[str, Any]],
+    export_prices: List[Dict[str, Any]],
+    solar_forecast: Dict[str, Any],
+    load_forecast: List[float],
+    current_capacity: float,
+    max_capacity: float,
+    hw_min_capacity: float,
+    efficiency: float,
+    home_charge_rate_kw: float,
+    log_rate_limited: Optional[Any] = None,
+    solar_reduction_kwh: Optional[List[float]] = None,
+    slot_actions: Optional[SlotActions] = None,
+) -> List[Dict[str, Any]]:
+    """Timeline in legacy format from planner modes and, if given, battery actions.
+
+    ``solar_reduction_kwh`` is PV the car and the boiler take before the
+    battery (planning.flex_loads); the timeline shows the battery without it.
+    """
+    battery = _Battery(max_capacity, hw_min_capacity, efficiency, home_charge_rate_kw / 4.0)
+    plan = slot_actions or SlotActions(planning_min_kwh=hw_min_capacity)
+    floor = plan.planning_min_kwh or hw_min_capacity
+    reductions = solar_reduction_kwh or []
+    timeline: List[Dict[str, Any]] = []
+    soc = current_capacity
+    for i, mode in enumerate(modes[: len(spot_prices)]):
+        ts_str, spot_price, export_price = _slot_prices(spot_prices, export_prices, i)
+        reduction = float(reductions[i] or 0.0) if i < len(reductions) else 0.0
+        solar_kwh = _slot_solar(ts_str, solar_forecast, log_rate_limited, reduction)
+        load_kwh = load_forecast[i] if i < len(load_forecast) else 0.125
+        action, export_power_w = plan.at(i)
+        box_mode, flow = _simulate_slot(
+            mode, action, export_power_w, soc, solar_kwh, load_kwh, battery, floor
+        )
+        soc = flow.soc
+        timeline.append(
+            _timeline_row(ts_str, box_mode, action, flow, solar_kwh, load_kwh, (spot_price, export_price))
+        )
+        if spot_prices[i].get("estimated"):
+            # Forecast price, not published by OTE (data/price_forecast.py).
+            timeline[-1]["estimated"] = True
+    return timeline
+
+
 def build_planner_timeline(
     *,
     modes: List[int],
@@ -62,158 +264,22 @@ def build_planner_timeline(
     home_charge_rate_kw: float,
     log_rate_limited: Optional[Any] = None,
     solar_reduction_kwh: Optional[List[float]] = None,
-    battery_actions: Optional[List[str]] = None,
-    battery_export_power_w: Optional[List[float]] = None,
-    planning_min_capacity: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
-    """Build timeline in legacy format from planner modes.
-
-    ``solar_reduction_kwh`` is PV the car and the boiler take before the
-    battery (planning.flex_loads); the timeline shows the battery without it.
-    """
-    timeline: List[Dict[str, Any]] = []
-    soc = current_capacity
-    charge_rate_kwh_15min = home_charge_rate_kw / 4.0
-
-    for i, mode in enumerate(modes):
-        if i >= len(spot_prices):
-            break
-        ts_str = str(spot_prices[i].get("time", ""))
-        spot_price = float(spot_prices[i].get("price", 0.0) or 0.0)
-        export_price = (
-            float(export_prices[i].get("price", 0.0) or 0.0)
-            if i < len(export_prices)
-            else 0.0
-        )
-
-        solar_kwh = 0.0
-        try:
-            ts = datetime.fromisoformat(ts_str)
-            if ts.tzinfo is None:
-                ts = dt_util.as_local(ts)
-            solar_kwh = get_solar_for_timestamp(
-                ts, solar_forecast, log_rate_limited=log_rate_limited
-            )
-        except Exception:
-            solar_kwh = 0.0
-        if solar_reduction_kwh and i < len(solar_reduction_kwh):
-            solar_kwh = max(0.0, solar_kwh - float(solar_reduction_kwh[i] or 0.0))
-
-        load_kwh = load_forecast[i] if i < len(load_forecast) else 0.125
-
-        action = battery_actions[i] if battery_actions and i < len(battery_actions) else None
-        # HOLD and EXPORT are battery actions while the inverter remains in Home 1.
-        box_mode = (
-            CBB_MODE_HOME_I
-            if action in {"discharge", "hold", "export"}
-            else CBB_MODE_HOME_UPS
-            if action == "charge"
-            else mode
-        )
-        battery_export_kwh = 0.0
-        if action == "hold":
-            solar_to_load = min(solar_kwh, load_kwh)
-            remaining_load = max(0.0, load_kwh - solar_to_load)
-            solar_surplus = max(0.0, solar_kwh - solar_to_load)
-            solar_charge = min(
-                solar_surplus,
-                max(0.0, (max_capacity - soc) / DEFAULT_CHARGE_EFFICIENCY),
-            )
-            soc = min(max_capacity, soc + solar_charge * DEFAULT_CHARGE_EFFICIENCY)
-            grid_export = max(0.0, solar_surplus - solar_charge)
-            grid_import = remaining_load
-            solar_charge_kwh = solar_charge
-            grid_charge_kwh = 0.0
-        elif action == "export":
-            solar_to_load = min(solar_kwh, load_kwh)
-            remaining_load = max(0.0, load_kwh - solar_to_load)
-            solar_surplus = max(0.0, solar_kwh - solar_to_load)
-            solar_charge = min(
-                solar_surplus,
-                max(0.0, (max_capacity - soc) / DEFAULT_CHARGE_EFFICIENCY),
-            )
-            after_solar = min(
-                max_capacity, soc + solar_charge * DEFAULT_CHARGE_EFFICIENCY
-            )
-            grid_export = max(0.0, solar_surplus - solar_charge)
-            available_output = max(0.0, after_solar - hw_min_capacity) * DEFAULT_EFFICIENCY
-            battery_to_load = min(remaining_load, available_output)
-            after_load = max(
-                hw_min_capacity,
-                after_solar - battery_to_load / DEFAULT_EFFICIENCY,
-            )
-            grid_import = max(0.0, remaining_load - battery_to_load)
-            battery_export_kwh = (
-                max(0.0, float(battery_export_power_w[i] or 0.0)) / 4000.0
-                if battery_export_power_w and i < len(battery_export_power_w)
-                else 0.0
-            )
-            floor = planning_min_capacity or hw_min_capacity
-            battery_export_kwh = min(
-                battery_export_kwh,
-                max(0.0, after_load - floor) * DEFAULT_EFFICIENCY,
-            )
-            soc = max(floor, after_load - battery_export_kwh / DEFAULT_EFFICIENCY)
-            grid_export += battery_export_kwh
-            solar_charge_kwh = solar_charge
-            grid_charge_kwh = 0.0
-        else:
-            res = simulate_interval(
-                mode=box_mode,
-                solar_kwh=solar_kwh,
-                load_kwh=load_kwh,
-                battery_soc_kwh=soc,
-                capacity_kwh=max_capacity,
-                hw_min_capacity_kwh=hw_min_capacity,
-                charge_efficiency=efficiency,
-                discharge_efficiency=efficiency,
-                home_charge_rate_kwh_15min=charge_rate_kwh_15min,
-            )
-            soc = res.new_soc_kwh
-            grid_import = res.grid_import_kwh
-            grid_export = res.grid_export_kwh
-            solar_charge_kwh = res.solar_charge_kwh
-            grid_charge_kwh = res.grid_charge_kwh
-
-        net_cost = (grid_import * spot_price) - (grid_export * export_price)
-
-        timeline.append(
-            {
-                "time": ts_str,
-                "timestamp": ts_str,
-                "battery_soc": round(soc, 6),
-                "battery_capacity_kwh": round(soc, 6),
-                "mode": int(box_mode),
-                "mode_name": CBB_MODE_NAMES.get(int(box_mode), "HOME I"),
-                **(
-                    {
-                        "battery_action": action,
-                        "battery_action_reason_code": _ACTION_REASON_CODES.get(
-                            action, "BATTERY_ACTION_UNKNOWN"
-                        ),
-                    }
-                    if action
-                    else {}
-                ),
-                "solar_kwh": round(solar_kwh, 6),
-                "load_kwh": round(load_kwh, 6),
-                "grid_import": round(grid_import, 6),
-                "grid_export": round(grid_export, 6),
-                "grid_net": round(grid_import - grid_export, 6),
-                "spot_price": round(spot_price, 6),
-                "spot_price_czk": round(spot_price, 6),
-                "export_price_czk": round(export_price, 6),
-                "net_cost": round(net_cost, 6),
-                "solar_charge_kwh": round(max(0.0, solar_charge_kwh), 6),
-                "grid_charge_kwh": round(max(0.0, grid_charge_kwh), 6),
-                "battery_export_power_w": round(battery_export_kwh * 4000.0, 3),
-            }
-        )
-        if spot_prices[i].get("estimated"):
-            # Forecast price, not published by OTE (data/price_forecast.py).
-            timeline[-1]["estimated"] = True
-
-    return timeline
+    """Build timeline in legacy format from planner modes (no battery actions)."""
+    return build_action_timeline(
+        modes=modes,
+        spot_prices=spot_prices,
+        export_prices=export_prices,
+        solar_forecast=solar_forecast,
+        load_forecast=load_forecast,
+        current_capacity=current_capacity,
+        max_capacity=max_capacity,
+        hw_min_capacity=hw_min_capacity,
+        efficiency=efficiency,
+        home_charge_rate_kw=home_charge_rate_kw,
+        log_rate_limited=log_rate_limited,
+        solar_reduction_kwh=solar_reduction_kwh,
+    )
 
 
 def format_planner_reason(

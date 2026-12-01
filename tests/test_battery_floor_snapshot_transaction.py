@@ -212,7 +212,7 @@ def planner_env(monkeypatch):
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [{"battery_capacity_kwh": 4.0}],
     )
     monkeypatch.setattr(
