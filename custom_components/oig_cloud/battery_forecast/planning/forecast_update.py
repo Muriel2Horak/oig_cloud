@@ -48,7 +48,6 @@ from ..timeline.planner import (
     attach_planner_reasons,
     SlotActions,
     build_action_timeline,
-    build_planner_timeline,
 )
 from ..types import CBB_MODE_NAMES, MIN_MODE_DURATION, CBBMode
 from . import auto_switch as auto_switch_module

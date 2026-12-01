@@ -533,17 +533,18 @@ def _best_after_previous(
     price: float,
     inputs: PlannerInputs,
     switch_cost: _SwitchCost,
+    grid: np.ndarray,
 ) -> Dict[str, np.ndarray]:
     """Cheapest continuation for each action the previous slot could have had."""
     curves: Dict[str, np.ndarray] = {}
     for previous in actions:
-        best: Optional[np.ndarray] = None
+        best = np.full_like(grid, np.inf)
         for action, value in candidates.items():
             total = value + _transition_cost_for_inputs(
                 previous, action, price, inputs, switch_cost
             )
-            best = total if best is None else np.minimum(best, total)
-        curves[previous] = best if best is not None else np.inf
+            best = np.minimum(best, total)
+        curves[previous] = best
     return curves
 
 
@@ -567,7 +568,7 @@ def _cost_to_go(
     for i in range(n - 1, -1, -1):
         candidates = _slot_action_curves(inputs, grid, floor_kwh, i, to_go[i + 1], actions)
         to_go[i] = _best_after_previous(
-            candidates, actions, inputs.prices[i], inputs, switch_cost
+            candidates, actions, inputs.prices[i], inputs, switch_cost, grid
         )
     return to_go
 
