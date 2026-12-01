@@ -143,11 +143,15 @@ class BatteryHoldController:
     def _target_for(self, action: str, floor: float, soc_pct: Optional[float]) -> Optional[float]:
         if str(action).lower() != "hold":
             return float(floor)
-        if self.active_target_pct is not None:
-            return max(float(floor), self.active_target_pct)
+        held = self.active_target_pct
+        target = held if held is not None else self._entry_target(soc_pct)
+        return None if target is None else max(float(floor), target)
+
+    def _entry_target(self, soc_pct: Optional[float]) -> Optional[float]:
+        """Target for entering a HOLD; a HOLD in place keeps its own."""
         if soc_pct is None or self.capabilities_disabled:
             return None
-        return max(float(floor), float(min(_MAX_HOLD_TARGET_PCT, math.ceil(float(soc_pct)))))
+        return float(min(_MAX_HOLD_TARGET_PCT, math.ceil(float(soc_pct))))
 
     # -- writes ------------------------------------------------------------
 
