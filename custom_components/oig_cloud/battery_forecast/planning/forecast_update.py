@@ -390,12 +390,7 @@ def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
     entry = getattr(sensor, "_config_entry", None)
     local_mode = entry is not None and _safe_configured_mode(entry) != DATA_SOURCE_CLOUD_ONLY
     if local_mode:
-        controller = controller_for_sensor(sensor)
-        if controller is not None:
-            user_floor = controller.observe_live_floor(percent)
-            if controller.active_target_pct is not None and user_floor is not None:
-                percent = user_floor
-                reason_class = BAT_MIN_OK
+        percent, reason_class = _operator_floor(sensor, percent, reason_class)
     return BoxFloorSnapshot(
         entity_id=entity_id,
         percent=percent,
@@ -404,6 +399,37 @@ def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
         last_updated=last_updated,
         local_mode=local_mode,
     )
+
+
+def _operator_floor(
+    sensor: Any, percent: Optional[float], reason_class: str
+) -> tuple[Optional[float], str]:
+    """The operator's bat_min, not the one the HOLD executor raised.
+
+    While a HOLD holds a raised bat_min the planning floor stays the operator's
+    own value; otherwise the planner would plan above its own HOLD target.
+    """
+    # Only an executor that already runs: it learns the floor itself before its
+    # first write, and with both options off nothing is created here.
+    controller = getattr(sensor, "_battery_hold_controller", None)
+    if controller is None:
+        return percent, reason_class
+    user_floor = controller.observe_live_floor(percent)
+    if controller.holding and user_floor is not None:
+        return user_floor, BAT_MIN_OK
+    return percent, reason_class
+
+
+async def _recover_battery_hold(sensor: Any) -> None:
+    """Once after start, return a HOLD a restart interrupted to the operator floor."""
+    controller = controller_for_sensor(sensor)
+    if controller is not None:
+        await controller.async_recover_once()
+
+
+def _current_battery_action(sensor: Any) -> Optional[str]:
+    controller = getattr(sensor, "_battery_hold_controller", None)
+    return "hold" if controller is not None and controller.holding else None
 
 
 def _box_floor_snapshot_is_current(sensor: Any, snapshot: BoxFloorSnapshot) -> bool:
@@ -1307,6 +1333,51 @@ def _planner_action_capabilities(
     return enabled_actions, export_limit_w
 
 
+# Default cost of one bat_min write into or out of HOLD when the option is unset:
+# flash wear of the box is unknown, so a token amount that only stops the plan
+# from toggling HOLD for a rounding-sized gain (operator can raise it).
+_DEFAULT_BAT_MIN_CHANGE_COST_CZK = 0.1
+
+
+def _bat_min_change_cost(opts: dict[str, Any]) -> float:
+    raw = opts.get("bat_min_change_cost_czk")
+    try:
+        value = float(raw) if raw is not None else _DEFAULT_BAT_MIN_CHANGE_COST_CZK
+    except (TypeError, ValueError):
+        return _DEFAULT_BAT_MIN_CHANGE_COST_CZK
+    return max(0.0, value)
+
+
+def _slot_battery_action(
+    mode: int, planned_mode: int, planned_state: Any, enabled_actions: set[str]
+) -> str:
+    """The battery action of a slot after the mode guards had their say."""
+    if mode == CBBMode.HOME_UPS.value:
+        return "charge"
+    if planned_mode == CBBMode.HOME_UPS.value:
+        # A guard that removed the UPS charge leaves a plain Home 1 slot.
+        return "discharge"
+    action = getattr(planned_state, "battery_action", "discharge")
+    return action if action in enabled_actions else "discharge"
+
+
+def _battery_action_rows(
+    guarded_modes: list[int], result: Any, enabled_actions: set[str]
+) -> tuple[list[str], list[float]]:
+    """Per slot battery action and planned battery export power (W)."""
+    states = list(getattr(result, "states", ()) or ())
+    actions: list[str] = []
+    export_power_w: list[float] = []
+    for i, mode in enumerate(guarded_modes):
+        planned_mode = result.modes[i] if i < len(result.modes) else mode
+        planned_state = states[i] if i < len(states) else None
+        action = _slot_battery_action(mode, planned_mode, planned_state, enabled_actions)
+        actions.append(action)
+        exported_kwh = float(getattr(planned_state, "battery_export_kwh", 0.0) or 0.0)
+        export_power_w.append(exported_kwh * 4000.0 if action == "export" else 0.0)
+    return actions, export_power_w
+
+
 def _flex_planner_inputs(
     flex_plan: Optional[FlexPlan], solar_kwh_list: list[float], n: int
 ) -> tuple[list[float], Optional[list[bool]]]:
@@ -1481,9 +1552,8 @@ def _run_planner(
             # Convert the configured W ceiling to the optimizer's 15-minute
             # energy budget. The executor independently applies the same cap.
             export_kwh_per_slot=export_limit_w / 4000.0,
-            bat_min_change_cost_czk=max(
-                0.0, float(opts.get("bat_min_change_cost_czk", 0.1) or 0.0)
-            ),
+            bat_min_change_cost_czk=_bat_min_change_cost(opts),
+            current_battery_action=_current_battery_action(sensor),
         )
 
         result = plan_battery_schedule(planner_inputs)
@@ -1531,29 +1601,9 @@ def _run_planner(
         )
         guarded_modes = _keep_ups_blocks(guarded_modes, result.modes, ups_allowed)
         guarded_modes = _force_ups_required(guarded_modes, ups_required)
-        battery_actions: list[str] = []
-        battery_export_power_w: list[float] = []
-        for i, mode in enumerate(guarded_modes):
-            planned_mode = result.modes[i] if i < len(result.modes) else mode
-            result_states = getattr(result, "states", ())
-            planned_state = result_states[i] if i < len(result_states) else None
-            if mode == CBBMode.HOME_UPS.value:
-                action = "charge"
-            elif planned_mode == CBBMode.HOME_UPS.value:
-                # A guard that removes UPS charging cannot leave a stale charge
-                # action attached to a Home 1 slot.
-                action = "discharge"
-            else:
-                action = getattr(planned_state, "battery_action", "discharge")
-                if action not in enabled_actions:
-                    action = "discharge"
-            battery_actions.append(action)
-            battery_export_power_w.append(
-                float(getattr(planned_state, "battery_export_kwh", 0.0) or 0.0)
-                * 4000.0
-                if action == "export"
-                else 0.0
-            )
+        battery_actions, battery_export_power_w = _battery_action_rows(
+            guarded_modes, result, enabled_actions
+        )
         timeline = build_planner_timeline(
             modes=guarded_modes,
             spot_prices=spot_prices,
@@ -2155,9 +2205,7 @@ async def async_update(sensor: Any) -> None:  # noqa: C901
         now_aware = dt_util.now()
         bucket_start = _bucket_start(now_aware)
 
-        hold_controller = controller_for_sensor(sensor)
-        if hold_controller is not None and hold_controller.active_target_pct is not None:
-            await hold_controller.restore_after_restart()
+        await _recover_battery_hold(sensor)
 
         # Enforce single in-flight computation.
         if _should_skip_bucket(sensor, bucket_start):

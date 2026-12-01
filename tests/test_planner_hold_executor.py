@@ -52,7 +52,7 @@ async def test_hold_writes_ceil_soc_and_release_restores_persisted_floor(monkeyp
     writes = []
     state = {"live": 21.0}
     hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=lambda *a, **k: None))
-    entry = SimpleNamespace(data={}, options={"hold_write_timeout_seconds": 0})
+    entry = SimpleNamespace(data={}, options={"hold_readback_timeout_seconds": 0})
     controller = BatteryHoldController(hass, entry, "123")
 
     async def write(_hass, _box, key, value, _service_data=None):
@@ -80,7 +80,7 @@ async def test_unverified_hold_write_restores_floor_and_enters_cooldown(monkeypa
 
     writes = []
     hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=lambda *a, **k: None))
-    entry = SimpleNamespace(data={}, options={"hold_write_timeout_seconds": 0, "hold_failure_cooldown_minutes": 60})
+    entry = SimpleNamespace(data={}, options={"hold_readback_timeout_seconds": 0, "hold_cooldown_minutes": 60})
     controller = BatteryHoldController(hass, entry, "123")
 
     async def write(_hass, _box, key, value, _service_data=None):
@@ -117,7 +117,7 @@ async def test_restart_restores_active_hold_to_persisted_floor(monkeypatch):
     hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=lambda *a, **k: None))
     entry = SimpleNamespace(
         data={"_oig_battery_hold": {"user_floor_pct": 21, "active_target_pct": 38}},
-        options={"hold_write_timeout_seconds": 0},
+        options={"hold_readback_timeout_seconds": 0},
     )
     controller = BatteryHoldController(hass, entry, "123")
 
@@ -136,3 +136,68 @@ async def test_restart_restores_active_hold_to_persisted_floor(monkeypatch):
     assert await controller.restore_after_restart() is True
     assert writes == [("tbl_batt_prms_bat_min", 21.0)]
     assert controller.active_target_pct is None
+
+
+class _RecordingStore:
+    """Home Assistant Store stand-in that counts scheduled saves."""
+
+    def __init__(self, loaded=None):
+        self.loaded = loaded
+        self.saves = 0
+
+    async def async_load(self):
+        return self.loaded
+
+    def async_delay_save(self, data_func, _delay):
+        self.saves += 1
+        self.last = data_func()
+
+
+@pytest.mark.asyncio
+async def test_unchanged_release_does_not_save_state_every_tick(monkeypatch):
+    """The watchdog asks every 30 s; an already released box must not be rewritten."""
+    from custom_components.oig_cloud.battery_forecast.planning import battery_hold
+
+    store = _RecordingStore()
+    controller = BatteryHoldController(
+        SimpleNamespace(), SimpleNamespace(data={}, options={}), "123", store=store
+    )
+    monkeypatch.setattr(battery_hold.pc, "local_route_available", lambda *_a: True)
+    monkeypatch.setattr(battery_hold.pc, "read_proxy_number", lambda *_a, **_k: 20.0)
+
+    for _ in range(5):
+        assert await controller.apply_action("discharge", current_soc_pct=60) is True
+    assert store.saves == 1  # the user floor, learned once
+    assert store.last["user_floor_pct"] == 20.0
+
+
+@pytest.mark.asyncio
+async def test_restart_recovery_runs_once(monkeypatch):
+    """Recovery after a restart must not release a HOLD set later in the same run."""
+    from custom_components.oig_cloud.battery_forecast.planning import battery_hold
+
+    writes = []
+    state = {"live": 38.0}
+    store = _RecordingStore({"user_floor_pct": 21, "active_target_pct": 38})
+    controller = BatteryHoldController(
+        SimpleNamespace(),
+        SimpleNamespace(data={}, options={"hold_readback_timeout_seconds": 0}),
+        "123",
+        store=store,
+    )
+
+    async def write(_hass, _box, key, value, _service_data=None):
+        writes.append(value)
+        state["live"] = float(value)
+
+    monkeypatch.setattr(battery_hold.pc, "async_write", write)
+    monkeypatch.setattr(battery_hold.pc, "local_route_available", lambda *_a: True)
+    monkeypatch.setattr(battery_hold.pc, "read_proxy_number", lambda *_a, **_k: state["live"])
+
+    assert await controller.async_recover_once() is True
+    assert writes == [21.0]
+    assert await controller.apply_action("hold", current_soc_pct=55.2) is True
+    assert writes == [21.0, 56]
+    assert await controller.async_recover_once() is True
+    assert writes == [21.0, 56], "a later recovery call must not release the new HOLD"
+    assert controller.active_target_pct == 56

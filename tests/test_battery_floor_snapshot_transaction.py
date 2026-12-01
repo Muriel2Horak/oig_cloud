@@ -490,11 +490,29 @@ async def test_active_hold_snapshot_uses_persisted_operator_floor(hass):
     }
     _set_floor(hass, "38")
     await hass.async_block_till_done()
+    # The executor runs (it holds 38 %); the snapshot never creates one itself.
+    from custom_components.oig_cloud.battery_forecast.planning.battery_hold import (
+        controller_for_sensor,
+    )
+
+    controller_for_sensor(sensor)
 
     snapshot = forecast_update_module._capture_box_floor_snapshot(sensor)
 
     assert snapshot.raw_state == "38"
     assert snapshot.percent == 21
+
+
+async def test_snapshot_creates_no_executor_with_actions_off(hass):
+    """With both options off the floor snapshot leaves the HOLD executor alone."""
+    sensor = _PlannerSensor(hass, _local_only())
+    _set_floor(hass, "20")
+    await hass.async_block_till_done()
+
+    snapshot = forecast_update_module._capture_box_floor_snapshot(sensor)
+
+    assert snapshot.percent == 20
+    assert getattr(sensor, "_battery_hold_controller", None) is None
 
 
 async def test_stable_run_with_config_entry_without_options_still_commits(

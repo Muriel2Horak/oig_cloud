@@ -62,6 +62,9 @@ class PlannerInputs:
     export_kwh_per_slot: float = 0.0
     # Cost each time the proxy changes bat_min into or out of HOLD.
     bat_min_change_cost_czk: float = 0.0
+    # What the executor is doing before the first slot ("hold" while it holds a
+    # raised bat_min). None: no HOLD in progress.
+    current_battery_action: Optional[str] = None
 
     @property
     def planning_min_kwh(self) -> float:
@@ -116,9 +119,14 @@ class PlannerInputs:
         if not (0.0 <= self.battery_wear_czk_per_kwh < float("inf")):
             raise ValueError("Battery wear must be a finite, non-negative cost")
 
+        self._validate_actions()
+
+    def _validate_actions(self) -> None:
         valid_actions = {"discharge", "charge", "hold", "export"}
         if not self.action_set or not self.action_set <= valid_actions:
             raise ValueError("Action set must contain valid battery actions")
+        if self.current_battery_action not in valid_actions | {None}:
+            raise ValueError("Current battery action must be a valid battery action")
         if not (0.0 <= self.export_kwh_per_slot < float("inf")):
             raise ValueError("Export limit must be finite and non-negative")
         if not (0.0 <= self.bat_min_change_cost_czk < float("inf")):

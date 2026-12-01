@@ -61,3 +61,20 @@ def test_default_action_set_is_the_legacy_pair() -> None:
 
     assert inputs.action_set == {"discharge", "charge"}
     assert ep.plan_battery_schedule(inputs).states[0].battery_action == "discharge"
+
+
+def test_a_hold_in_progress_is_not_entered_again_at_the_first_slot() -> None:
+    """Each 15-minute replan starts from what the executor holds; charging the
+    HOLD entry again on every run would drift the plan out of HOLD."""
+    from custom_components.oig_cloud.battery_forecast import economic_planner as ep
+
+    fresh = _inputs(action_set={"discharge", "charge", "hold"}, bat_min_change_cost_czk=0.5)
+    holding = _inputs(
+        action_set={"discharge", "charge", "hold"},
+        bat_min_change_cost_czk=0.5,
+        current_battery_action="hold",
+    )
+    switch = ep._no_switch_cost
+    assert ep._transition_cost_for_inputs(None, "hold", 5.0, fresh, switch) == 0.5
+    assert ep._transition_cost_for_inputs(None, "hold", 5.0, holding, switch) == 0.0
+    assert ep._transition_cost_for_inputs(None, "discharge", 5.0, holding, switch) == 0.5

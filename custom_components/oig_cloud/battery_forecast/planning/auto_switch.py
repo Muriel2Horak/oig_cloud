@@ -328,10 +328,39 @@ async def auto_switch_watchdog_tick(sensor: Any, now: datetime) -> None:
     await _apply_planned_battery_action(sensor, now, timeline)
 
 
+def _battery_actions_enabled(sensor: Any) -> bool:
+    options = _entry_options(sensor)
+    return bool(options.get("battery_hold_planning") or options.get("battery_export_planning"))
+
+
+def _hold_controller_in_use(sensor: Any) -> Any:
+    """The HOLD executor while an action is enabled or a HOLD still needs releasing.
+
+    With both options off nothing runs: no reads, no state, no writes.
+    """
+    controller = controller_for_sensor(sensor)
+    if controller is None:
+        return None
+    if _battery_actions_enabled(sensor) or controller.holding:
+        return controller
+    return None
+
+
+def _battery_soc_pct(sensor: Any) -> Optional[float]:
+    get_current = getattr(sensor, "_get_current_battery_capacity", None)
+    get_maximum = getattr(sensor, "_get_max_battery_capacity", None)
+    if not callable(get_current) or not callable(get_maximum):
+        return None
+    current, maximum = get_current(), get_maximum()
+    if current is None or not maximum:
+        return None
+    return current * 100.0 / maximum
+
+
 async def _apply_planned_battery_action(
     sensor: Any, now: datetime, timeline: List[Dict[str, Any]]
 ) -> None:
-    action = _planned_battery_action_for_time(sensor, now, timeline)
+    action = _planned_battery_action_for_time(now, timeline)
     if action != "export":
         await _stop_planned_export(sensor, "planner action changed")
     if action is None:
@@ -345,20 +374,16 @@ async def _apply_planned_battery_action(
 
 
 async def _apply_local_battery_action(sensor: Any, action: str) -> bool:
-    controller = controller_for_sensor(sensor)
-    if controller is not None:
-        if not getattr(sensor, "_battery_hold_recovered", False):
-            if not await controller.restore_after_restart():
-                return False
-            sensor._battery_hold_recovered = True
-        current = sensor._get_current_battery_capacity()
-        maximum = sensor._get_max_battery_capacity()
-        soc_pct = current * 100.0 / maximum if current is not None and maximum else None
-        if not await controller.apply_action(action, soc_pct):
-            if action == "export":
-                await _stop_planned_export(sensor, "local HOLD release unavailable")
-            return False
-    return True
+    controller = _hold_controller_in_use(sensor)
+    if controller is None:
+        return True
+    if not await controller.async_recover_once():
+        return False
+    if await controller.apply_action(action, _battery_soc_pct(sensor)):
+        return True
+    if action == "export":
+        await _stop_planned_export(sensor, "local HOLD release unavailable")
+    return False
 
 
 def _export_manager(sensor: Any) -> Any:
@@ -366,8 +391,6 @@ def _export_manager(sensor: Any) -> Any:
     entry = getattr(sensor, "_config_entry", None)
     if hass is None or entry is None:
         return None
-    from ...const import DOMAIN
-
     entry_id = getattr(entry, "entry_id", None)
     if not entry_id:
         return None
@@ -386,6 +409,68 @@ async def _stop_planned_export(sensor: Any, reason: str) -> None:
     sensor._planned_export_window = None
 
 
+def _export_cap_w(sensor: Any) -> float:
+    return max(0.0, float(_entry_options(sensor).get("proxy_export_limit_w", 0) or 0))
+
+
+def _export_capability_ok(sensor: Any, entry: Any, hass: Any) -> bool:
+    from ...control import proxy_control as pc
+
+    controller = controller_for_sensor(sensor)
+    return bool(
+        _entry_options(sensor).get("battery_export_planning", False)
+        and _export_cap_w(sensor) > 0
+        and pc.control_enabled(entry)
+        and pc.local_route_available(hass, entry)
+        and not (controller and controller.capabilities_disabled)
+        and get_current_box_mode(sensor) == SERVICE_MODE_HOME_1
+    )
+
+
+def _interval_start(interval: Dict[str, Any]) -> Optional[datetime]:
+    timestamp = interval.get("time") or interval.get("timestamp")
+    return parse_timeline_timestamp(timestamp) if timestamp else None
+
+
+def _current_slot_index(now: datetime, timeline: List[Dict[str, Any]]) -> Optional[int]:
+    selected: Optional[int] = None
+    for index, interval in enumerate(timeline):
+        start = _interval_start(interval)
+        if start is None:
+            continue
+        if start <= now:
+            selected = index
+        elif selected is not None:
+            break
+    return selected
+
+
+def _export_run_end(timeline: List[Dict[str, Any]], index: int) -> Optional[datetime]:
+    """End of the contiguous EXPORT run that contains slot ``index``."""
+    last = index
+    for later in range(index + 1, len(timeline)):
+        if str(timeline[later].get("battery_action", "")).lower() != "export":
+            break
+        last = later
+    start = _interval_start(timeline[last])
+    return None if start is None else start + timedelta(minutes=INTERVAL_MINUTES)
+
+
+def _planned_export_request(
+    sensor: Any, now: datetime, timeline: List[Dict[str, Any]]
+) -> Optional[Tuple[int, datetime]]:
+    """(power W capped by the inverter limit, end of the run), or None."""
+    index = _current_slot_index(now, timeline)
+    if index is None:
+        return None
+    planned = max(0.0, float(timeline[index].get("battery_export_power_w", 0) or 0))
+    power = min(_export_cap_w(sensor), planned)
+    until = _export_run_end(timeline, index)
+    if power < 1 or until is None:
+        return None
+    return max(1, int(round(power))), until
+
+
 async def _start_planned_export(
     sensor: Any, now: datetime, timeline: List[Dict[str, Any]]
 ) -> None:
@@ -394,73 +479,24 @@ async def _start_planned_export(
     manager = _export_manager(sensor)
     if entry is None or hass is None or manager is None:
         return
-    from ...control import proxy_control as pc
-    from ...const import DOMAIN
-
-    options = _entry_options(sensor)
-    configured_cap = max(0.0, float(options.get("proxy_export_limit_w", 0) or 0))
-    controller = controller_for_sensor(sensor)
-    if (
-        not options.get("battery_export_planning", False)
-        or configured_cap <= 0
-        or not pc.control_enabled(entry)
-        or not pc.local_route_available(hass, entry)
-        or bool(controller and controller.capabilities_disabled)
-        or get_current_box_mode(sensor) != SERVICE_MODE_HOME_1
-    ):
+    if not _export_capability_ok(sensor, entry, hass):
         await _stop_planned_export(sensor, "export capability unavailable")
         return
-
-    selected_index = None
-    for index, interval in enumerate(timeline):
-        timestamp = interval.get("time") or interval.get("timestamp")
-        start = parse_timeline_timestamp(timestamp) if timestamp else None
-        if start is None:
-            continue
-        if start <= now:
-            selected_index = index
-        elif selected_index is not None:
-            break
-    if selected_index is None:
-        await _stop_planned_export(sensor, "no current export interval")
+    request = _planned_export_request(sensor, now, timeline)
+    if request is None:
+        await _stop_planned_export(sensor, "no planned export now")
         return
-
-    current = timeline[selected_index]
-    power = min(
-        configured_cap,
-        max(0.0, float(current.get("battery_export_power_w", 0) or 0)),
-    )
-    if power < 1:
-        await _stop_planned_export(sensor, "planned export power is zero")
-        return
-
-    last_index = selected_index
-    for index in range(selected_index + 1, len(timeline)):
-        if str(timeline[index].get("battery_action", "")).lower() != "export":
-            break
-        last_index = index
-    last_start = parse_timeline_timestamp(
-        timeline[last_index].get("time") or timeline[last_index].get("timestamp")
-    )
-    if last_start is None:
-        return
-    until = last_start + timedelta(minutes=INTERVAL_MINUTES)
-    target_power = max(1, int(round(power)))
+    target_power, until = request
     fingerprint = (target_power, until.isoformat())
-    if manager.stop_in_progress:
-        return
-    if manager.active and getattr(sensor, "_planned_export_window", None) == fingerprint:
+    if manager.stop_in_progress or (
+        manager.active and getattr(sensor, "_planned_export_window", None) == fingerprint
+    ):
         return
     try:
         await hass.services.async_call(
             DOMAIN,
             "battery_export",
-            {
-                "limit": target_power,
-                "until": until,
-                "acknowledgement": True,
-                "warning": True,
-            },
+            {"limit": target_power, "until": until, "acknowledgement": True, "warning": True},
             blocking=True,
         )
         sensor._planned_export_window = fingerprint
@@ -470,21 +506,13 @@ async def _start_planned_export(
 
 
 async def _release_hold_before_charge(sensor: Any) -> None:
+    """A raised bat_min would inhibit the charge: release it before Home UPS."""
     controller = controller_for_sensor(sensor)
-    if controller is None or controller.active_target_pct is None:
+    if controller is None or not controller.holding:
         return
-    if not getattr(sensor, "_battery_hold_recovered", False):
-        if not await controller.restore_after_restart():
-            return
-        sensor._battery_hold_recovered = True
-    get_current = getattr(sensor, "_get_current_battery_capacity", None)
-    get_maximum = getattr(sensor, "_get_max_battery_capacity", None)
-    if not callable(get_current) or not callable(get_maximum):
+    if not await controller.async_recover_once():
         return
-    current = get_current()
-    maximum = get_maximum()
-    soc_pct = current * 100.0 / maximum if current is not None and maximum else None
-    await controller.apply_action("charge", soc_pct)
+    await controller.apply_action("charge", _battery_soc_pct(sensor))
 
 
 def _entry_options(sensor: Any) -> Dict[str, Any]:
@@ -571,11 +599,16 @@ async def enforce_ev_backup_ups(sensor: Any, now: datetime) -> bool:
             REASON_EV_BACKUP_OVERLOAD,
             {"since": timer.since.isoformat() if timer.since else None},
         )
-    if drawing and in_ups:
-        await ensure_ups_charge_current(sensor, now)
     if drawing:
-        await _stop_planned_export(sensor, "EV backup priority")
+        await _serve_drawing_car(sensor, now, in_ups)
     return drawing
+
+
+async def _serve_drawing_car(sensor: Any, now: datetime, in_ups: bool) -> None:
+    """The car on the backup output wins: no battery export, breaker-limited charge."""
+    await _stop_planned_export(sensor, "EV backup priority")
+    if in_ups:
+        await ensure_ups_charge_current(sensor, now)
 
 
 # Every mode change ends with the box resetting its AC charge current to 50 A
@@ -648,20 +681,8 @@ async def ensure_ups_charge_current(sensor: Any, now: datetime) -> bool:
     since = _get_last_mode_change_time(sensor)
     if since is None or now - since < UPS_CHARGE_SETTLE:
         return False
-    sent = getattr(sensor, "_ups_charge_sent_for", None)
-    if sent == (since, False) and getattr(sensor, "_ups_charge_sent_amps", None) == amps:
+    if _charge_write_redundant(sensor, since, car, current, amps, now):
         return False
-    if car:
-        last_at = getattr(sensor, "_ups_charge_car_sent_at", None)
-        if sent == (since, True) and (
-            (last_at is not None and now - last_at < UPS_CHARGE_CAR_REFRESH)
-            or (current is not None and abs(current - amps) < UPS_CHARGE_CAR_STEP_A)
-        ):
-            return False
-    # Re-evaluate on every watchdog tick, even after a write. The box can
-    # temporarily report a 6 A FMT limit and later return to the configured
-    # 125 A limit without leaving Home UPS; suppressing writes for the whole
-    # stretch would leave the transient value in place indefinitely.
     shield = get_service_shield(sensor)
     if shield is not None and (
         getattr(shield, "pending", None) or getattr(shield, "queue", None) or getattr(shield, "running", None)
@@ -685,6 +706,31 @@ async def ensure_ups_charge_current(sensor: Any, now: datetime) -> bool:
         amps,
     )
     return True
+
+
+def _charge_write_redundant(
+    sensor: Any,
+    since: datetime,
+    car: bool,
+    current: Optional[float],
+    amps: int,
+    now: datetime,
+) -> bool:
+    """True when this Home UPS stretch already got this current.
+
+    Compared per current, not once per stretch: the box reports a 6 A limit
+    while it formats the battery (FMT) and 125 A again afterwards, all inside
+    one Home UPS stretch; 29. 11. 2026 the 6 A written then stayed for good.
+    """
+    sent = getattr(sensor, "_ups_charge_sent_for", None)
+    if sent == (since, False) and getattr(sensor, "_ups_charge_sent_amps", None) == amps:
+        return True
+    if not car or sent != (since, True):
+        return False
+    last_at = getattr(sensor, "_ups_charge_car_sent_at", None)
+    recent = last_at is not None and now - last_at < UPS_CHARGE_CAR_REFRESH
+    small_step = current is not None and abs(current - amps) < UPS_CHARGE_CAR_STEP_A
+    return recent or small_step
 
 
 def get_planned_mode_for_time(
@@ -717,7 +763,7 @@ def get_planned_mode_for_time(
 
 
 def _planned_battery_action_for_time(
-    sensor: Any, reference_time: datetime, timeline: List[Dict[str, Any]]
+    reference_time: datetime, timeline: List[Dict[str, Any]]
 ) -> Optional[str]:
     """Return the battery action for the slot; older timelines have none."""
     selected: Optional[str] = None
@@ -784,11 +830,7 @@ def get_mode_switch_offset(
         return fallback
 
     try:
-        entry_id = getattr(sensor._config_entry, "entry_id", None)  # pylint: disable=protected-access
-        if not entry_id:
-            return fallback
-        entry = sensor._hass.data.get(DOMAIN, {}).get(entry_id, {})
-        service_shield = entry.get("service_shield")
+        service_shield = _entry_runtime_data(sensor).get("service_shield")
         mode_tracker = getattr(service_shield, "mode_tracker", None)
         if not mode_tracker:
             return fallback
@@ -814,11 +856,27 @@ def get_service_shield(sensor: Any) -> Optional[Any]:
     if not sensor._hass or not sensor._config_entry:  # pylint: disable=protected-access
         return None
 
+    return _entry_runtime_data(sensor).get("service_shield")
+
+
+def _entry_runtime_data(sensor: Any) -> Dict[str, Any]:
+    """The integration's runtime data for this entry; empty for an entry without ID."""
     entry_id = getattr(sensor._config_entry, "entry_id", None)  # pylint: disable=protected-access
     if not entry_id:
-        return None
-    entry = sensor._hass.data.get(DOMAIN, {}).get(entry_id, {})
-    return entry.get("service_shield")
+        return {}
+    return sensor._hass.data.get(DOMAIN, {}).get(entry_id, {})  # pylint: disable=protected-access
+
+
+async def _prepare_for_box_mode(sensor: Any, target_mode: str) -> None:
+    """End the battery actions the new box mode cannot carry.
+
+    A raised bat_min would inhibit the charge Home UPS is entered for, and a
+    battery export runs only in Home 1.
+    """
+    if target_mode == SERVICE_MODE_HOME_UPS:
+        await _release_hold_before_charge(sensor)
+    if target_mode != SERVICE_MODE_HOME_1:
+        await _stop_planned_export(sensor, "box mode leaving Home 1")
 
 
 async def execute_mode_change(
@@ -844,12 +902,7 @@ async def execute_mode_change(
         return context
 
     now = dt_util.now()
-    if target_mode == SERVICE_MODE_HOME_UPS:
-        # A raised proxy bat_min would inhibit the upcoming charge; release it
-        # before asking the box to enter Home UPS.
-        await _release_hold_before_charge(sensor)
-    if target_mode != SERVICE_MODE_HOME_1:
-        await _stop_planned_export(sensor, "box mode leaving Home 1")
+    await _prepare_for_box_mode(sensor, target_mode)
     if target_mode != SERVICE_MODE_HOME_UPS and ev_backup_car_drawing(sensor):
         _LOGGER.info(
             "[AutoModeSwitch] Keeping Home UPS (%s wanted %s): the car on the backup output is charging",
