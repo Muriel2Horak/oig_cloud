@@ -262,6 +262,13 @@ class BatteryHoldController:
         if target is None:
             return False
         holding = str(action).lower() == "hold"
+        settled = self._settled(live, target, holding)
+        if settled is not None:
+            return settled
+        return await self._write_target(target, floor, holding)
+
+    def _settled(self, live: Optional[float], target: float, holding: bool) -> Optional[bool]:
+        """The outcome without a write, or None when bat_min has to be written."""
         if live is not None and math.isclose(live, target, abs_tol=0.01):
             self._set("active_target_pct", target if holding else None)
             return True
@@ -270,7 +277,7 @@ class BatteryHoldController:
             # behind the box must not turn every tick into another write.
             _LOGGER.debug("bat_min %s left until the HOLD cooldown ends", live)
             return False
-        return await self._write_target(target, floor, holding)
+        return None
 
     async def restore_after_restart(self) -> bool:
         """Once after start: return an interrupted HOLD to the saved floor."""

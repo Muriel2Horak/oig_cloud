@@ -391,7 +391,7 @@ def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
         last_updated = getattr(state, "last_updated", None)
 
     local_mode = _entry_is_local(getattr(sensor, "_config_entry", None))
-    managed_floor = _managed_floor_pct(sensor) if local_mode else None
+    managed_floor = _managed_floor_pct(sensor, local_mode)
     if managed_floor is not None:
         percent, reason_class = managed_floor, BAT_MIN_OK
     return BoxFloorSnapshot(
@@ -409,7 +409,7 @@ def _entry_is_local(entry: Any) -> bool:
     return entry is not None and _safe_configured_mode(entry) != DATA_SOURCE_CLOUD_ONLY
 
 
-def _managed_floor_pct(sensor: Any) -> Optional[float]:
+def _managed_floor_pct(sensor: Any, local_mode: bool) -> Optional[float]:
     """The configured battery minimum while the HOLD executor owns bat_min.
 
     The box value is then ours (a HOLD target, or one a restart left behind)
@@ -418,7 +418,7 @@ def _managed_floor_pct(sensor: Any) -> Optional[float]:
     """
     # Only an executor that already runs; with both options off nothing is
     # created here.
-    controller = getattr(sensor, "_battery_hold_controller", None)
+    controller = getattr(sensor, "_battery_hold_controller", None) if local_mode else None
     if controller is None or not controller.manages_floor:
         return None
     return controller.floor_pct
@@ -467,17 +467,18 @@ def _box_floor_snapshot_is_current(sensor: Any, snapshot: BoxFloorSnapshot) -> b
     if snapshot.floor_managed:
         # The executor's own writes move the box value; the floor stays put.
         return True
+    return _live_bat_min_raw(sensor, entity_id) == snapshot.raw_state
 
+
+def _live_bat_min_raw(sensor: Any, entity_id: Optional[str]) -> Optional[str]:
     hass = getattr(sensor, "hass", None) or getattr(sensor, "_hass", None)
-    state = None
-    if entity_id is not None and hass is not None:
-        try:
-            state = hass.states.get(entity_id)
-        except (TypeError, AttributeError):
-            state = None
-
-    raw_state = getattr(state, "state", None) if state is not None else None
-    return raw_state == snapshot.raw_state
+    if entity_id is None or hass is None:
+        return None
+    try:
+        state = hass.states.get(entity_id)
+    except (TypeError, AttributeError):
+        return None
+    return getattr(state, "state", None) if state is not None else None
 
 
 # Retry delay after a discarded run, as for the other box-floor deferrals:
