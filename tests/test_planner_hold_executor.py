@@ -46,7 +46,7 @@ async def test_ups_watchdog_reapplies_configured_current_after_fmt(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_hold_writes_ceil_soc_and_release_restores_persisted_floor(monkeypatch):
+async def test_hold_writes_ceil_soc_and_release_restores_configured_floor(monkeypatch):
     from custom_components.oig_cloud.battery_forecast.planning import battery_hold
 
     writes = []
@@ -70,8 +70,8 @@ async def test_hold_writes_ceil_soc_and_release_restores_persisted_floor(monkeyp
     assert await controller.apply_action("hold", current_soc_pct=37.2) is True
     assert writes == [("tbl_batt_prms_bat_min", 38)]
     assert await controller.apply_action("discharge", current_soc_pct=37.2) is True
-    assert writes[-1] == ("tbl_batt_prms_bat_min", 21.0)
-    assert controller.user_floor_pct == 21.0
+    # The 21 % the box showed before is not the floor; the configured 20 % is.
+    assert writes[-1] == ("tbl_batt_prms_bat_min", 20.0)
 
 
 @pytest.mark.asyncio
@@ -91,25 +91,38 @@ async def test_unverified_hold_write_restores_floor_and_enters_cooldown(monkeypa
     monkeypatch.setattr(battery_hold.pc, "read_proxy_number", lambda *_a, **_k: 21.0)
 
     assert await controller.apply_action("hold", current_soc_pct=37) is False
-    assert writes == [("tbl_batt_prms_bat_min", 37), ("tbl_batt_prms_bat_min", 21.0)]
+    assert writes == [("tbl_batt_prms_bat_min", 37), ("tbl_batt_prms_bat_min", 20.0)]
     assert controller.active_target_pct is None
     assert controller.capabilities_disabled is True
 
 
-def test_operator_bat_min_change_during_hold_updates_persisted_floor():
-    hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=lambda *a, **k: None))
+@pytest.mark.parametrize(
+    ("fraction", "floor"),
+    [(None, 20.0), (0.25, 25.0), (0.10, 20.0), (0.99, 95.0), ("x", 20.0)],
+)
+def test_floor_is_the_configured_minimum_within_what_the_box_accepts(fraction, floor):
+    options = {} if fraction is None else {"hw_min_fraction": fraction}
+    controller = BatteryHoldController(
+        SimpleNamespace(), SimpleNamespace(data={}, options=options), "123"
+    )
+
+    assert controller.floor_pct == floor
+
+
+def test_a_floor_learned_by_older_builds_is_dropped():
     entry = SimpleNamespace(
-        data={"_oig_battery_hold": {"user_floor_pct": 21, "active_target_pct": 38}},
+        data={"_oig_battery_hold": {"user_floor_pct": 89, "active_target_pct": 38}},
         options={},
     )
-    controller = BatteryHoldController(hass, entry, "123")
+    controller = BatteryHoldController(SimpleNamespace(), entry, "123")
 
-    assert controller.observe_live_floor(25) == 25
+    assert "user_floor_pct" not in controller.state
+    assert controller.floor_pct == 20.0
     assert controller.active_target_pct == 38
 
 
 @pytest.mark.asyncio
-async def test_restart_restores_active_hold_to_persisted_floor(monkeypatch):
+async def test_restart_restores_active_hold_to_configured_floor(monkeypatch):
     from custom_components.oig_cloud.battery_forecast.planning import battery_hold
 
     writes = []
@@ -134,7 +147,7 @@ async def test_restart_restores_active_hold_to_persisted_floor(monkeypatch):
     )
 
     assert await controller.restore_after_restart() is True
-    assert writes == [("tbl_batt_prms_bat_min", 21.0)]
+    assert writes == [("tbl_batt_prms_bat_min", 20.0)]
     assert controller.active_target_pct is None
 
 
@@ -167,8 +180,7 @@ async def test_unchanged_release_does_not_save_state_every_tick(monkeypatch):
 
     for _ in range(5):
         assert await controller.apply_action("discharge", current_soc_pct=60) is True
-    assert store.saves == 1  # the user floor, learned once
-    assert store.last["user_floor_pct"] == 20.0
+    assert store.saves == 0
 
 
 @pytest.mark.asyncio
@@ -195,11 +207,11 @@ async def test_restart_recovery_runs_once(monkeypatch):
     monkeypatch.setattr(battery_hold.pc, "read_proxy_number", lambda *_a, **_k: state["live"])
 
     assert await controller.async_recover_once() is True
-    assert writes == [21.0]
+    assert writes == [20.0]
     assert await controller.apply_action("hold", current_soc_pct=55.2) is True
-    assert writes == [21.0, 56]
+    assert writes == [20.0, 56]
     assert await controller.async_recover_once() is True
-    assert writes == [21.0, 56], "a later recovery call must not release the new HOLD"
+    assert writes == [20.0, 56], "a later recovery call must not release the new HOLD"
     assert controller.active_target_pct == 56
 
 
@@ -256,7 +268,7 @@ async def test_a_hold_in_place_keeps_its_target_while_soc_falls(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_the_value_being_written_is_not_learned_as_the_operator_floor(monkeypatch):
+async def test_the_value_being_written_never_becomes_the_floor(monkeypatch):
     import asyncio
 
     writes, live, release = [], {"value": 20.0}, asyncio.Event()
@@ -264,9 +276,54 @@ async def test_the_value_being_written_is_not_learned_as_the_operator_floor(monk
 
     task = asyncio.create_task(controller.apply_action("hold", current_soc_pct=31))
     await asyncio.sleep(0)
-    # The box already reports the new value before the readback loop sees it.
-    assert controller.observe_live_floor(31) == 20.0
     release.set()
     assert await task is True
-    assert controller.observe_live_floor(31) == 20.0
-    assert controller.user_floor_pct == 20.0
+    assert controller.floor_pct == 20.0
+    assert await controller.apply_action("discharge", current_soc_pct=31) is True
+    assert writes == [31, 20.0]
+
+
+@pytest.mark.asyncio
+async def test_a_hold_a_restart_cut_short_is_released_after_start(monkeypatch):
+    """6. 12. 2026: a restart cut a write of 89 % short; the store never knew it."""
+    writes, live = [], {"value": 89.0}
+    controller = _hold_controller(
+        monkeypatch, live, writes, options={"battery_hold_planning": True}
+    )
+
+    assert await controller.async_recover_once() is True
+    assert writes == [20.0]
+    assert live["value"] == 20.0
+
+
+@pytest.mark.asyncio
+async def test_without_actions_a_restart_leaves_the_box_value_alone(monkeypatch):
+    writes, live = [], {"value": 35.0}
+    controller = _hold_controller(monkeypatch, live, writes)
+
+    assert await controller.async_recover_once() is True
+    assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_a_release_puts_a_left_behind_bat_min_back_to_the_floor(monkeypatch):
+    writes, live = [], {"value": 89.0}
+    controller = _hold_controller(monkeypatch, live, writes)
+
+    assert await controller.apply_action("discharge", current_soc_pct=93) is True
+    assert writes == [20.0]
+    assert controller.active_target_pct is None
+
+
+@pytest.mark.asyncio
+async def test_a_lagging_readback_in_cooldown_writes_nothing_more(monkeypatch):
+    """The fail-safe wrote the floor once; a stale readback must not repeat it."""
+    writes, live = [], {"value": 89.0}
+    controller = _hold_controller(monkeypatch, live, writes)
+    controller.state["cooldown_until"] = (
+        datetime.now(timezone.utc) + timedelta(minutes=30)
+    ).isoformat()
+
+    for _ in range(3):
+        assert await controller.apply_action("discharge", current_soc_pct=93) is False
+    assert writes == []

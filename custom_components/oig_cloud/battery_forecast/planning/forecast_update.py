@@ -364,6 +364,8 @@ class BoxFloorSnapshot:
     raw_state: Optional[str]
     last_updated: Optional[datetime]
     local_mode: bool
+    # The floor is the configured minimum, not the box value (HOLD executor).
+    floor_managed: bool = False
 
 
 def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
@@ -389,8 +391,9 @@ def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
         last_updated = getattr(state, "last_updated", None)
 
     local_mode = _entry_is_local(getattr(sensor, "_config_entry", None))
-    if local_mode:
-        percent, reason_class = _operator_floor(sensor, percent, reason_class)
+    managed_floor = _managed_floor_pct(sensor) if local_mode else None
+    if managed_floor is not None:
+        percent, reason_class = managed_floor, BAT_MIN_OK
     return BoxFloorSnapshot(
         entity_id=entity_id,
         percent=percent,
@@ -398,6 +401,7 @@ def _capture_box_floor_snapshot(sensor: Any) -> BoxFloorSnapshot:
         raw_state=raw_state,
         last_updated=last_updated,
         local_mode=local_mode,
+        floor_managed=managed_floor is not None,
     )
 
 
@@ -405,23 +409,19 @@ def _entry_is_local(entry: Any) -> bool:
     return entry is not None and _safe_configured_mode(entry) != DATA_SOURCE_CLOUD_ONLY
 
 
-def _operator_floor(
-    sensor: Any, percent: Optional[float], reason_class: str
-) -> tuple[Optional[float], str]:
-    """The operator's bat_min, not the one the HOLD executor raised.
+def _managed_floor_pct(sensor: Any) -> Optional[float]:
+    """The configured battery minimum while the HOLD executor owns bat_min.
 
-    While a HOLD holds a raised bat_min the planning floor stays the operator's
-    own value; otherwise the planner would plan above its own HOLD target.
+    The box value is then ours (a HOLD target, or one a restart left behind)
+    and never the operator's: on 6. 12. 2026 a left-behind 89 % became the
+    planning floor. Without the executor the box value is the operator's own.
     """
-    # Only an executor that already runs: it learns the floor itself before its
-    # first write, and with both options off nothing is created here.
+    # Only an executor that already runs; with both options off nothing is
+    # created here.
     controller = getattr(sensor, "_battery_hold_controller", None)
-    if controller is None:
-        return percent, reason_class
-    user_floor = controller.observe_live_floor(percent)
-    if controller.holding and user_floor is not None:
-        return user_floor, BAT_MIN_OK
-    return percent, reason_class
+    if controller is None or not controller.manages_floor:
+        return None
+    return controller.floor_pct
 
 
 async def _recover_battery_hold(sensor: Any) -> None:
@@ -463,6 +463,10 @@ def _box_floor_snapshot_is_current(sensor: Any, snapshot: BoxFloorSnapshot) -> b
     )
     if current_local_mode != snapshot.local_mode:
         return False
+
+    if snapshot.floor_managed:
+        # The executor's own writes move the box value; the floor stays put.
+        return True
 
     hass = getattr(sensor, "hass", None) or getattr(sensor, "_hass", None)
     state = None

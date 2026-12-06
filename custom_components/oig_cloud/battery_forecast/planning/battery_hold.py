@@ -5,10 +5,15 @@ HOLD keeps the battery where it is: Home 1 with the box's "Baterie grid minimum"
 box 2206237016 (29. 11. 2026): a lowered bat_min releases full discharge within
 2-2.5 minutes, a write is read back in 35-70 s, the cloud cannot write bat_min.
 
-The executor remembers the operator's own bat_min (the user floor) and always
-returns to it. Its state lives in its own store, saved only when it changes:
-the config entry would rewrite core.config_entries and run the update listener
-on every write.
+The floor every release returns to is the configured battery minimum
+(option ``hw_min_fraction``, 20 % by default; the box accepts nothing lower).
+It is never read back from the box: on 6. 12. 2026 a restart cut a HOLD write
+short, the box kept 89 %, and the executor took that for the operator's own
+minimum, so neither the planner nor any release went below 89 % again. Any
+other value on the box is ours, a HOLD left behind, and a release puts the
+floor back. The state lives in its own store, saved only when it changes: the
+config entry would rewrite core.config_entries and run the update listener on
+every write.
 
 One write at a time: the auto-switch ticks every 30 s and a readback takes up
 to two minutes, so overlapping ticks once spent the hourly write limit on
@@ -34,6 +39,9 @@ _STORE_SAVE_DELAY_S = 2.0
 # Highest HOLD target: the box keeps bat_min at least 5 points below "Dobití AC"
 # (kept at 100 %), and lowers bat_min by itself otherwise.
 _MAX_HOLD_TARGET_PCT = 95
+# The box accepts bat_min from 20 % (SW45 manual).
+_MIN_BOX_FLOOR_PCT = 20.0
+_DEFAULT_FLOOR_FRACTION = 0.20
 # Readback wait when the option is unset: writes were read back in 35-70 s.
 _DEFAULT_READBACK_TIMEOUT_S = 120.0
 _DEFAULT_COOLDOWN_MIN = 60.0
@@ -52,6 +60,20 @@ def _as_float(value: Any) -> Optional[float]:
         return None
 
 
+def configured_floor_pct(entry: Any) -> float:
+    """The battery minimum (%): no plan goes below it, every release returns to it."""
+    fraction = _as_float((getattr(entry, "options", None) or {}).get("hw_min_fraction"))
+    if fraction is None or not 0.0 < fraction < 1.0:
+        fraction = _DEFAULT_FLOOR_FRACTION
+    pct = float(round(fraction * 100.0))
+    return min(float(_MAX_HOLD_TARGET_PCT), max(_MIN_BOX_FLOOR_PCT, pct))
+
+
+def _actions_enabled(entry: Any) -> bool:
+    options = getattr(entry, "options", None) or {}
+    return bool(options.get("battery_hold_planning") or options.get("battery_export_planning"))
+
+
 def _make_store(hass: Any, box_id: str) -> Any:
     try:
         from homeassistant.core import HomeAssistant
@@ -64,7 +86,7 @@ def _make_store(hass: Any, box_id: str) -> Any:
 
 
 class BatteryHoldController:
-    """Remember the operator floor and apply verified proxy ``bat_min`` writes."""
+    """Apply verified proxy ``bat_min`` writes: a HOLD target or the configured floor."""
 
     def __init__(
         self, hass: Any, entry: Any, box_id: str, *, sensor: Any = None, store: Any = None
@@ -77,16 +99,21 @@ class BatteryHoldController:
         self._loaded = self._store is None
         legacy = (getattr(entry, "data", None) or {}).get(_LEGACY_ENTRY_KEY, {})
         self.state: dict[str, Any] = dict(legacy) if isinstance(legacy, dict) else {}
+        # Builds before 6. 12. 2026 learned the floor from the box; never used.
+        self.state.pop("user_floor_pct", None)
         self.recovered = False
         self._write_lock = asyncio.Lock()
-        # Value being written now; never mistaken for the operator floor.
-        self._pending_target: Optional[float] = None
 
     # -- state -------------------------------------------------------------
 
     @property
-    def user_floor_pct(self) -> Optional[float]:
-        return _as_float(self.state.get("user_floor_pct"))
+    def floor_pct(self) -> float:
+        return configured_floor_pct(self.entry)
+
+    @property
+    def manages_floor(self) -> bool:
+        """bat_min is ours: an action is enabled, or a HOLD still needs releasing."""
+        return _actions_enabled(self.entry) or self.holding
 
     @property
     def active_target_pct(self) -> Optional[float]:
@@ -113,6 +140,7 @@ class BatteryHoldController:
         stored = await self._store.async_load()
         if isinstance(stored, dict):
             self.state.update(stored)
+            self.state.pop("user_floor_pct", None)
 
     def _set(self, key: str, value: Any) -> None:
         if self.state.get(key) == value:
@@ -126,16 +154,6 @@ class BatteryHoldController:
         return default if value is None or value < 0 else value
 
     # -- floor -------------------------------------------------------------
-
-    def observe_live_floor(self, live_pct: Optional[float]) -> Optional[float]:
-        """Learn the operator floor: any live value that is not our HOLD target."""
-        if live_pct is None or not 0 < float(live_pct) < 100:
-            return self.user_floor_pct
-        live_pct = float(live_pct)
-        ours = [t for t in (self.active_target_pct, self._pending_target) if t is not None]
-        if not any(math.isclose(live_pct, t, abs_tol=0.01) for t in ours):
-            self._set("user_floor_pct", live_pct)
-        return self.user_floor_pct
 
     def _read_live(self) -> Optional[float]:
         return pc.read_proxy_number(self.hass, self.box_id, _BAT_MIN_KEY)
@@ -158,11 +176,7 @@ class BatteryHoldController:
     async def _write_verified(self, value: float) -> bool:
         if not pc.local_route_available(self.hass, self.entry):
             raise RuntimeError("local proxy control route is unavailable")
-        self._pending_target = float(value)
-        try:
-            return await self._await_readback(value)
-        finally:
-            self._pending_target = None
+        return await self._await_readback(value)
 
     async def _await_readback(self, value: float) -> bool:
         await pc.async_write(self.hass, self.box_id, _BAT_MIN_KEY, value, {})
@@ -243,10 +257,7 @@ class BatteryHoldController:
             _LOGGER.warning("HOLD skipped because local proxy control is unavailable")
             return False
         live = self._read_live()
-        floor = self.observe_live_floor(live)
-        if floor is None:
-            _LOGGER.warning("HOLD skipped because operator bat_min floor is unavailable")
-            return False
+        floor = self.floor_pct
         target = self._target_for(action, floor, current_soc_pct)
         if target is None:
             return False
@@ -254,6 +265,11 @@ class BatteryHoldController:
         if live is not None and math.isclose(live, target, abs_tol=0.01):
             self._set("active_target_pct", target if holding else None)
             return True
+        if not holding and self.capabilities_disabled:
+            # The fail-safe already wrote the floor once; a readback lagging
+            # behind the box must not turn every tick into another write.
+            _LOGGER.debug("bat_min %s left until the HOLD cooldown ends", live)
+            return False
         return await self._write_target(target, floor, holding)
 
     async def restore_after_restart(self) -> bool:
@@ -263,8 +279,8 @@ class BatteryHoldController:
 
     async def _restore_after_restart(self) -> bool:
         await self.async_load()
-        target, floor = self.active_target_pct, self.user_floor_pct
-        if target is None or floor is None:
+        floor = self.floor_pct
+        if self.active_target_pct is None and not self._left_on_box(floor):
             self.recovered = True
             return True
         if not pc.local_route_available(self.hass, self.entry):
@@ -279,6 +295,13 @@ class BatteryHoldController:
         self._set("active_target_pct", None)
         self.recovered = True
         return True
+
+    def _left_on_box(self, floor: float) -> bool:
+        """A raised bat_min nobody recorded: a HOLD write a restart cut short."""
+        if not _actions_enabled(self.entry):
+            return False
+        live = self._read_live()
+        return live is not None and not math.isclose(live, floor, abs_tol=0.01)
 
     async def async_recover_once(self) -> bool:
         """Restore after a restart unless that already happened."""

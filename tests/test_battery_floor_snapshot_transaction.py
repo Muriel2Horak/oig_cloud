@@ -482,7 +482,7 @@ async def test_capture_box_floor_snapshot_tolerates_config_entry_without_options
     assert snapshot.reason_class == forecast_update_module.BAT_MIN_OK
 
 
-async def test_active_hold_snapshot_uses_persisted_operator_floor(hass):
+async def test_active_hold_snapshot_uses_the_configured_floor(hass):
     sensor = _PlannerSensor(hass, _local_only())
     sensor._config_entry.data["_oig_battery_hold"] = {
         "user_floor_pct": 21,
@@ -500,7 +500,28 @@ async def test_active_hold_snapshot_uses_persisted_operator_floor(hass):
     snapshot = forecast_update_module._capture_box_floor_snapshot(sensor)
 
     assert snapshot.raw_state == "38"
-    assert snapshot.percent == 21
+    assert snapshot.percent == 20.0
+    assert snapshot.floor_managed is True
+
+
+async def test_a_bat_min_left_on_the_box_is_not_the_planning_floor(hass):
+    """6. 12. 2026: a HOLD write a restart cut short left 89 % on the box."""
+    sensor = _PlannerSensor(hass, _local_only())
+    sensor._config_entry.options["battery_hold_planning"] = True
+    _set_floor(hass, "89")
+    await hass.async_block_till_done()
+    from custom_components.oig_cloud.battery_forecast.planning.battery_hold import (
+        controller_for_sensor,
+    )
+
+    controller_for_sensor(sensor)
+    snapshot = forecast_update_module._capture_box_floor_snapshot(sensor)
+
+    assert snapshot.percent == 20.0
+    # The executor then writes the floor; that must not discard the plan.
+    _set_floor(hass, "20")
+    await hass.async_block_till_done()
+    assert forecast_update_module._box_floor_snapshot_is_current(sensor, snapshot)
 
 
 async def test_snapshot_creates_no_executor_with_actions_off(hass):
