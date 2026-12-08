@@ -60,14 +60,7 @@ class OIGCloudEvView(HomeAssistantView):
             "enabled": True,
             "car": {
                 "soc_pct": _float_state(hass, options.get(CONF_EV_SOC_ENTITY)),
-                # The runtime's view also counts the wallbox connector.
-                "plugged_in": (
-                    runtime.last_plugged
-                    if runtime.last_plugged is not None
-                    else str(plugged_state.state).lower() in _PLUGGED_STATES
-                    if plugged_state is not None
-                    else None
-                ),
+                "plugged_in": _car_plugged(runtime, plugged_state),
                 "capacity_kwh": summary.get("capacity_kwh"),
             },
             "next_departure": summary.get("next_departure"),
@@ -84,6 +77,15 @@ class OIGCloudEvView(HomeAssistantView):
             "days": [day.as_dict() for day in runtime.days()],
         }
         return web.json_response(body)
+
+
+def _car_plugged(runtime: Any, plugged_state: Any) -> Optional[bool]:
+    """The runtime's view (it also counts the wallbox connector), else the car's sensor."""
+    if runtime.last_plugged is not None:
+        return bool(runtime.last_plugged)
+    if plugged_state is None:
+        return None
+    return str(plugged_state.state).lower() in _PLUGGED_STATES
 
 
 def _runtime_or_error(hass: Any, box_id: str) -> Tuple[Any, Optional[web.Response]]:

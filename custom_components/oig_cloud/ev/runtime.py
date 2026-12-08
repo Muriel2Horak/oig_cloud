@@ -158,6 +158,10 @@ async def async_fetch_hourly_statistics(
     return await get_instance(hass).async_add_executor_job(_read)
 
 
+def _memory_dict(memory: Optional[SocMemory]) -> Optional[Dict[str, Any]]:
+    return memory.as_dict() if memory is not None else None
+
+
 class EvRuntime:
     def __init__(self, hass: Any, entry_id: str, options: Mapping[str, Any]) -> None:
         self.hass = hass
@@ -285,7 +289,7 @@ class EvRuntime:
             "calendar": self.calendar.as_dict(),
             "charge_override": self.charge_override.as_dict() if self.charge_override else None,
             "control": dict(self.control_state),
-            "soc_memory": self.soc_memory.as_dict() if self.soc_memory else None,
+            "soc_memory": _memory_dict(self.soc_memory),
         }
         await self._store.async_save(data)
 
