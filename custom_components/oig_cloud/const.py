@@ -174,6 +174,9 @@ CONF_EV_CHARGER_POWER_ENTITY = "ev_charger_power_entity"  # optional (kW or W)
 # Used when the car's cloud reports no SoC or plug state.
 CONF_EV_CONNECTOR_STATUS_ENTITY = "ev_connector_status_entity"  # optional sensor
 CONF_EV_CHARGER_ENERGY_ENTITY = "ev_charger_energy_entity"  # optional sensor (kWh)
+# Where a missing car SoC is pushed to (a notify service, e.g. a phone), on
+# top of the persistent notification.
+CONF_EV_NOTIFY_SERVICE = "ev_notify_service"
 CONF_EV_CAPACITY_KWH = "ev_capacity_kwh"  # charger kWh per 100 %; 0 = learn
 DEFAULT_EV_CAPACITY_KWH = 0.0
 CONF_EV_MAX_POWER_KW = "ev_max_power_kw"

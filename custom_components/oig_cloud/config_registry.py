@@ -412,6 +412,7 @@ _register(
           optional=True, show_if=_EV_ON, reload_on_change=True),
     Field("ev_charger_energy_entity", "battery", str, default="", entity_domain="sensor",
           optional=True, show_if=_EV_ON),
+    Field("ev_notify_service", "battery", str, default="", optional=True, show_if=_EV_ON),
     Field("ev_capacity_kwh", "battery", float, default=0.0, min=0.0, max=200.0, step=0.1,
           show_if=_EV_ON, reload_on_change=True),
     Field("ev_max_power_kw", "battery", float, default=11.0, min=1.0, max=22.0, step=0.1,

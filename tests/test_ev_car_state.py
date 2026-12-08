@@ -184,3 +184,28 @@ def test_a_long_silence_notifies_once_and_clears_when_the_soc_returns():
         states.values["sensor.car_soc"] = "55"
         runtime.build_request(NOW + timedelta(hours=1))
         assert dismiss.call_count == 1
+
+
+def test_a_long_silence_is_pushed_to_the_configured_phone():
+    calls = []
+
+    async def async_call(domain, service, data):
+        calls.append((domain, service, data["title"]))
+
+    hass = SimpleNamespace(
+        states=_States({"sensor.car_soc": "unavailable", "sensor.wallbox_connector": "Preparing"}),
+        data={},
+        services=SimpleNamespace(async_call=async_call),
+    )
+    tasks = []
+    hass.async_create_task = lambda coro, *a, **k: tasks.append(coro)
+    runtime = EvRuntime(hass, "entry", {**OPTIONS, "ev_notify_service": "notify.mobile_app_phone"})
+    pn = "homeassistant.components.persistent_notification"
+    with patch(f"{pn}.async_create"), patch(f"{pn}.async_dismiss"):
+        runtime.build_request(NOW)
+        runtime.build_request(NOW + timedelta(minutes=31))
+    import asyncio
+
+    assert len(tasks) == 1
+    asyncio.run(tasks[0])
+    assert calls == [("notify", "mobile_app_phone", "OIG: chybí stav baterie auta")]

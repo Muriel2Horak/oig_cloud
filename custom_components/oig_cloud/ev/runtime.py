@@ -32,6 +32,7 @@ from ..const import (
     CONF_EV_HOLIDAYS,
     CONF_EV_MAX_POWER_KW,
     CONF_EV_MIN_POWER_KW,
+    CONF_EV_NOTIFY_SERVICE,
     CONF_EV_PHASES,
     CONF_EV_PLUGGED_ENTITY,
     CONF_EV_SOC_ENTITY,
@@ -87,6 +88,11 @@ _NOT_REPORTED = {"unavailable", "unknown", ""}
 STORE_VERSION = 1
 # A car on the cable without a SoC for this long gets the user a notification.
 SOC_MISSING_NOTIFY_AFTER = timedelta(minutes=30)
+_SOC_MISSING_TITLE = "OIG: chybí stav baterie auta"
+_SOC_MISSING_MESSAGE = (
+    "Auto je v nabíječce, ale jeho integrace nehlásí stav baterie. Nabíjení se "
+    "plánuje odhadem z wallboxu. Zkontrolujte přihlášení integrace auta."
+)
 
 
 def _make_store(hass: Any, entry_id: str) -> Any:
@@ -579,14 +585,28 @@ class EvRuntime:
 
             persistent_notification.async_create(
                 self.hass,
-                "Auto je v nabíječce, ale jeho integrace nehlásí stav baterie. "
-                "Nabíjení se plánuje odhadem z wallboxu. Zkontrolujte přihlášení "
-                "integrace auta.",
-                title="OIG: chybí stav baterie auta",
+                _SOC_MISSING_MESSAGE,
+                title=_SOC_MISSING_TITLE,
                 notification_id=self._soc_notification_id,
             )
         except Exception as err:  # a notification must never stop the plan
             _LOGGER.debug("EV SoC notification failed: %s", err)
+        self._push_soc_missing()
+
+    def _push_soc_missing(self) -> None:
+        """The same message to the configured notify service (a phone)."""
+        service = str(self.live_options().get(CONF_EV_NOTIFY_SERVICE) or "").strip()
+        domain, _, name = service.partition(".")
+        if domain != "notify" or not name:
+            return
+        services = getattr(self.hass, "services", None)
+        if services is None or not callable(getattr(self.hass, "async_create_task", None)):
+            return
+        self.hass.async_create_task(
+            services.async_call(
+                "notify", name, {"title": _SOC_MISSING_TITLE, "message": _SOC_MISSING_MESSAGE}
+            )
+        )
 
     def _dismiss_soc_notification(self) -> None:
         try:
