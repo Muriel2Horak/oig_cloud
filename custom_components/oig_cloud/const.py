@@ -169,6 +169,11 @@ CONF_EV_CHARGE_LIMIT_ENTITY = "ev_charge_limit_entity"  # optional number/sensor
 CONF_EV_CHARGE_LIMIT_PCT = "ev_charge_limit_pct"
 DEFAULT_EV_CHARGE_LIMIT_PCT = 100.0
 CONF_EV_CHARGER_POWER_ENTITY = "ev_charger_power_entity"  # optional (kW or W)
+# The wallbox's own view of the car (ev/car_state.py): OCPP connector status
+# (car on the cable, car stopped drawing) and its energy meter (kWh total).
+# Used when the car's cloud reports no SoC or plug state.
+CONF_EV_CONNECTOR_STATUS_ENTITY = "ev_connector_status_entity"  # optional sensor
+CONF_EV_CHARGER_ENERGY_ENTITY = "ev_charger_energy_entity"  # optional sensor (kWh)
 CONF_EV_CAPACITY_KWH = "ev_capacity_kwh"  # charger kWh per 100 %; 0 = learn
 DEFAULT_EV_CAPACITY_KWH = 0.0
 CONF_EV_MAX_POWER_KW = "ev_max_power_kw"

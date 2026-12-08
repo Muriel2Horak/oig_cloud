@@ -86,6 +86,8 @@ export interface EvData {
   next_departure?: string | null;
   need_pct?: number | null;
   issue?: string | null;
+  /** Where the planned SoC came from when the car itself reports none. */
+  soc_source?: 'car' | 'estimated' | 'full' | 'assumed_empty' | null;
   profile?: Record<string, EvWeekday> | null;
   profile_updated_at?: string | null;
   plan?: EvPlan | null;
@@ -458,8 +460,20 @@ function dayWord(iso: string): string {
   return dayTitle(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
 }
 
+const SOC_SOURCE_NOTES: Record<string, string> = {
+  estimated: 'Auto nehlásí stav baterie; počítá se z posledního známého stavu a energie z wallboxu.',
+  full: 'Auto nehlásí stav baterie; wallbox hlásí, že auto už nebere proud, bere se jako nabité.',
+  assumed_empty: 'Auto nehlásí stav baterie; plánuje se nabití do plna, auto se samo zastaví.',
+};
+
 /** One sentence that says what happens with the car, and one with numbers. */
 export function evHeadline(data: EvData): EvHeadline {
+  const headline = planHeadline(data);
+  const note = data.soc_source ? SOC_SOURCE_NOTES[data.soc_source] : undefined;
+  return note ? { ...headline, detail: `${headline.detail} ${note}`.trim() } : headline;
+}
+
+function planHeadline(data: EvData): EvHeadline {
   const plan = data.plan;
   if (data.issue === 'soc_unavailable') return { tone: 'idle', title: 'Nabití auta není známé', detail: 'Senzor nabití auta teď nehlásí hodnotu.' };
   if (data.issue === 'capacity_unknown') return { tone: 'idle', title: 'Chybí kapacita baterie auta', detail: 'Doplňte ji v nastavení auta nebo počkejte na první nabíjení.' };

@@ -60,8 +60,11 @@ class OIGCloudEvView(HomeAssistantView):
             "enabled": True,
             "car": {
                 "soc_pct": _float_state(hass, options.get(CONF_EV_SOC_ENTITY)),
+                # The runtime's view also counts the wallbox connector.
                 "plugged_in": (
-                    str(plugged_state.state).lower() in _PLUGGED_STATES
+                    runtime.last_plugged
+                    if runtime.last_plugged is not None
+                    else str(plugged_state.state).lower() in _PLUGGED_STATES
                     if plugged_state is not None
                     else None
                 ),
@@ -70,6 +73,7 @@ class OIGCloudEvView(HomeAssistantView):
             "next_departure": summary.get("next_departure"),
             "need_pct": summary.get("need_pct"),
             "issue": summary.get("issue"),
+            "soc_source": summary.get("soc_source"),
             "profile": summary.get("profile"),
             "profile_updated_at": summary.get("profile_updated_at"),
             "plan": plan.as_detail_dict() if plan is not None else None,

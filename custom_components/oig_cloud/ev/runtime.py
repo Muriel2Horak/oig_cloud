@@ -26,7 +26,9 @@ from ..const import (
     CONF_EV_CAPACITY_KWH,
     CONF_EV_CHARGE_LIMIT_ENTITY,
     CONF_EV_CHARGE_LIMIT_PCT,
+    CONF_EV_CHARGER_ENERGY_ENTITY,
     CONF_EV_CHARGER_POWER_ENTITY,
+    CONF_EV_CONNECTOR_STATUS_ENTITY,
     CONF_EV_HOLIDAYS,
     CONF_EV_MAX_POWER_KW,
     CONF_EV_MIN_POWER_KW,
@@ -52,6 +54,12 @@ from ..const import (
     SIGNAL_EV_PLAN_UPDATED,
 )
 from ..shared.background import start_background
+from .car_state import (
+    SOC_FROM_CAR,
+    SocMemory,
+    connector_plugged,
+    fallback_soc,
+)
 from .calendar import (
     DayOverride,
     EvCalendarData,
@@ -75,7 +83,10 @@ PROFILE_REFRESH = timedelta(hours=24)
 # A charger hour below this mean power did not really charge.
 CHARGING_HOUR_MIN_KW = 0.3
 _PLUGGED_STATES = {"on", "true", "connected", "plugged", "plugged_in", "home", "charging"}
+_NOT_REPORTED = {"unavailable", "unknown", ""}
 STORE_VERSION = 1
+# A car on the cable without a SoC for this long gets the user a notification.
+SOC_MISSING_NOTIFY_AFTER = timedelta(minutes=30)
 
 
 def _make_store(hass: Any, entry_id: str) -> Any:
@@ -162,6 +173,12 @@ class EvRuntime:
         self.charge_override: Optional[ChargeOverride] = None
         self.next_day: Optional[EvDay] = None
         self.last_plugged: Optional[bool] = None
+        # Last SoC the car reported while plugged in; dropped when unplugged.
+        self.soc_memory: Optional[SocMemory] = None
+        # Where the planned SoC came from: the car, or a fallback (car_state).
+        self.soc_source: Optional[str] = None
+        self._soc_missing_since: Optional[datetime] = None
+        self._soc_missing_notified = False
         # Set by the forecast cycle: asks it to plan again soon.
         self.request_replan: Optional[Callable[[], None]] = None
         # Set by the battery forecast (planning.flex_glue): is the box in Home
@@ -187,13 +204,20 @@ class EvRuntime:
         )
         self.controller = EvController(self)
         self.controller.start()
-        plugged_entity = self.options.get(CONF_EV_PLUGGED_ENTITY)
-        if plugged_entity:
+        watched = [
+            entity
+            for entity in (
+                self.options.get(CONF_EV_PLUGGED_ENTITY),
+                self.options.get(CONF_EV_CONNECTOR_STATUS_ENTITY),
+            )
+            if entity
+        ]
+        if watched:
             from homeassistant.helpers.event import async_track_state_change_event
 
             # Plugging in or out changes the plan at once, not at the next slot.
             self._unsub_plug = async_track_state_change_event(
-                self.hass, [plugged_entity], self._on_plug_change
+                self.hass, watched, self._on_plug_change
             )
 
     async def async_stop(self) -> None:
@@ -251,6 +275,7 @@ class EvRuntime:
         self.charge_override = ChargeOverride.from_dict(raw.get("charge_override"))
         control = raw.get("control")
         self.control_state = dict(control) if isinstance(control, dict) else {}
+        self.soc_memory = SocMemory.from_dict(raw.get("soc_memory"))
         self.calendar.prune((now or dt_util.now()).date())
 
     async def async_save(self) -> None:
@@ -260,6 +285,7 @@ class EvRuntime:
             "calendar": self.calendar.as_dict(),
             "charge_override": self.charge_override.as_dict() if self.charge_override else None,
             "control": dict(self.control_state),
+            "soc_memory": self.soc_memory.as_dict() if self.soc_memory else None,
         }
         await self._store.async_save(data)
 
@@ -388,19 +414,12 @@ class EvRuntime:
         from ..battery_forecast.planning.flex_loads import EvRequest
 
         now = now or dt_util.now()
-        soc = _float_state(self.hass, self.options.get(CONF_EV_SOC_ENTITY))
-        if soc is None:
-            self.last_request_issue = "soc_unavailable"
-            return None
         capacity = self.capacity_kwh()
         if not capacity:
             self.last_request_issue = "capacity_unknown"
             return None
-        plugged_entity = self.options.get(CONF_EV_PLUGGED_ENTITY)
-        plugged = True
-        if plugged_entity:
-            state = self.hass.states.get(plugged_entity)
-            plugged = state is not None and str(state.state).lower() in _PLUGGED_STATES
+        plugged = self._plugged()
+        self._forget_soc_on_unplug(plugged)
         car_limit = _float_state(self.hass, self.options.get(CONF_EV_CHARGE_LIMIT_ENTITY))
         limit = car_limit if car_limit is not None and 0 < car_limit <= 100 else float(
             self.options.get(CONF_EV_CHARGE_LIMIT_PCT, DEFAULT_EV_CHARGE_LIMIT_PCT)
@@ -411,6 +430,11 @@ class EvRuntime:
             # the integration may write the target into the car.
             known_car_limit = car_limit is not None and 0 < car_limit <= 100
             limit = target if self.set_car_limit() or not known_car_limit else min(target, limit)
+        soc = self._resolve_soc(now, plugged=plugged, capacity=float(capacity), limit=limit)
+        if soc is None:
+            self.last_request_issue = "soc_unavailable"
+            self.last_plugged = plugged
+            return None
         max_power = float(self.options.get(CONF_EV_MAX_POWER_KW, DEFAULT_EV_MAX_POWER_KW))
         target_mode = str(self.options.get(CONF_EV_TARGET_MODE, DEFAULT_EV_TARGET_MODE))
 
@@ -461,6 +485,117 @@ class EvRuntime:
             target_mode=target_mode,
         )
 
+    def _plugged(self) -> bool:
+        """The car's own cable sensor, or the wallbox connector when it is silent."""
+        car = self._car_plugged()
+        if car is True:
+            return True
+        connector_entity = self.options.get(CONF_EV_CONNECTOR_STATUS_ENTITY)
+        connector = connector_plugged(self._raw_state(connector_entity)) if connector_entity else None
+        if connector is not None:
+            return connector
+        if car is None:
+            # Neither says anything: without a cable sensor the car counts as
+            # plugged (option unset), with a silent one it does not.
+            return not self.options.get(CONF_EV_PLUGGED_ENTITY)
+        return False
+
+    def _forget_soc_on_unplug(self, plugged: bool) -> None:
+        """The car may be driven now: what it had on the cable no longer holds."""
+        if self.last_plugged is True and not plugged and self.soc_memory is not None:
+            self.soc_memory = None
+            self._save_soc_memory()
+
+    def _car_plugged(self) -> Optional[bool]:
+        plugged_entity = self.options.get(CONF_EV_PLUGGED_ENTITY)
+        if not plugged_entity:
+            return None
+        raw = self._raw_state(plugged_entity)
+        if raw is None or raw in _NOT_REPORTED:
+            return None
+        return raw in _PLUGGED_STATES
+
+    def _raw_state(self, entity_id: Optional[str]) -> Optional[str]:
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        return None if state is None else str(state.state).strip().lower()
+
+    def _resolve_soc(
+        self, now: datetime, *, plugged: bool, capacity: float, limit: float
+    ) -> Optional[float]:
+        """The car's SoC, or a fallback while it is plugged in and reports none."""
+        energy = _float_state(self.hass, self.options.get(CONF_EV_CHARGER_ENERGY_ENTITY))
+        soc = _float_state(self.hass, self.options.get(CONF_EV_SOC_ENTITY))
+        if soc is not None:
+            self._soc_reported(now, soc, plugged=plugged, energy=energy)
+            return soc
+        if not plugged:
+            self.soc_source = None
+            return None
+        self._soc_missing(now)
+        soc, self.soc_source = fallback_soc(
+            self.soc_memory,
+            connector_raw=self._raw_state(self.options.get(CONF_EV_CONNECTOR_STATUS_ENTITY)),
+            energy_now_kwh=energy,
+            capacity_kwh=capacity,
+            limit_pct=limit,
+        )
+        return soc
+
+    def _soc_reported(
+        self, now: datetime, soc: float, *, plugged: bool, energy: Optional[float]
+    ) -> None:
+        self.soc_source = SOC_FROM_CAR
+        self._soc_missing_since = None
+        if self._soc_missing_notified:
+            self._soc_missing_notified = False
+            self._dismiss_soc_notification()
+        if not plugged:
+            return
+        memory = self.soc_memory
+        if memory is not None and memory.pct == soc and memory.energy_kwh == energy:
+            return
+        self.soc_memory = SocMemory(pct=soc, at=now, energy_kwh=energy)
+        self._save_soc_memory()
+
+    def _save_soc_memory(self) -> None:
+        if not callable(getattr(self.hass, "async_create_task", None)):
+            return  # no event loop to save from (a bare test double)
+        start_background(self.hass, self.async_save(), name="oig_cloud_ev_store_save")
+
+    def _soc_missing(self, now: datetime) -> None:
+        if self._soc_missing_since is None:
+            self._soc_missing_since = now
+        if self._soc_missing_notified or now - self._soc_missing_since < SOC_MISSING_NOTIFY_AFTER:
+            return
+        self._soc_missing_notified = True
+        try:
+            from homeassistant.components import persistent_notification
+
+            persistent_notification.async_create(
+                self.hass,
+                "Auto je v nabíječce, ale jeho integrace nehlásí stav baterie. "
+                "Nabíjení se plánuje odhadem z wallboxu. Zkontrolujte přihlášení "
+                "integrace auta.",
+                title="OIG: chybí stav baterie auta",
+                notification_id=self._soc_notification_id,
+            )
+        except Exception as err:  # a notification must never stop the plan
+            _LOGGER.debug("EV SoC notification failed: %s", err)
+
+    def _dismiss_soc_notification(self) -> None:
+        try:
+            from homeassistant.components import persistent_notification
+
+            persistent_notification.async_dismiss(self.hass, self._soc_notification_id)
+        except Exception as err:
+            _LOGGER.debug("EV SoC notification dismiss failed: %s", err)
+
+    @property
+    def _soc_notification_id(self) -> str:
+        return f"oig_cloud_ev_soc_{self.entry_id}"
+
     def publish(self, plan: Optional[EvPlan]) -> None:
         self.last_plan = plan
         async_dispatcher_send(self.hass, SIGNAL_EV_PLAN_UPDATED.format(entry_id=self.entry_id))
@@ -479,6 +614,7 @@ class EvRuntime:
                 self.profile_updated_at.isoformat() if self.profile_updated_at else None
             ),
             "issue": self.last_request_issue,
+            "soc_source": self.soc_source,
             "next_day": self.next_day.as_dict() if self.next_day else None,
             "charge_override": self.charge_override.as_dict() if self.charge_override else None,
             "vacations": self.calendar.as_dict()["vacations"],
