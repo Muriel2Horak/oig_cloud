@@ -109,6 +109,23 @@ class _Command:
     at: datetime
 
 
+_HEATING_KEY = "heating"
+
+
+def _parse_heating(raw: Any) -> Optional[tuple]:
+    """(departure, started, preheat_until) from the store, None when unreadable."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        departure = datetime.fromisoformat(str(raw["for"]))
+        started = datetime.fromisoformat(str(raw["started"]))
+        until = raw.get("preheat_until")
+        preheat_until = datetime.fromisoformat(str(until)) if until else None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return departure, started, preheat_until
+
+
 def amps_for_power(power_kw: float, phases: int, low: float, high: float) -> int:
     """Wallbox current for a planned power, within the charger's range."""
     if power_kw <= 0:
@@ -227,6 +244,7 @@ class EvController:
         now = now or dt_util.now()
         options = self._options()
         plugged = self.runtime.last_plugged is not False
+        await self._restore_heating(now)
         if not plugged:
             # Unplugging ends a manual hold and forgets the last command.
             self.manual_hold_until = None
@@ -556,10 +574,36 @@ class EvController:
             self.heating_started_at = now
             if plugged and options.get(CONF_EV_CONTROL_MODE, DEFAULT_EV_CONTROL_MODE) == MODE_WALLBOX:
                 self.preheat_until = day.departure
+            await self._remember_heating()
             window = options.get(CONF_EV_WINDOW_HEATING_ENTITY)
             if window:
                 await self._call("switch", "turn_on", {"entity_id": window})
             _LOGGER.info("EV control: heating the car for the %s departure", day.departure)
+
+    async def _remember_heating(self) -> None:
+        """The heating survives a restart: no second start, the limit and wallbox still follow it."""
+        if self.preconditioned_for is None or self.heating_started_at is None:
+            return
+        self.runtime.control_state[_HEATING_KEY] = {
+            "for": self.preconditioned_for.isoformat(),
+            "started": self.heating_started_at.isoformat(),
+            "preheat_until": self.preheat_until.isoformat() if self.preheat_until else None,
+        }
+        await self.runtime.async_save()
+
+    async def _restore_heating(self, now: datetime) -> None:
+        """After a restart: the heating that runs for a departure still ahead."""
+        if self.preconditioned_for is not None:
+            return
+        saved = self.runtime.control_state.get(_HEATING_KEY)
+        if saved is None:
+            return
+        heating = _parse_heating(saved)
+        if heating is None or heating[0] <= now:
+            self.runtime.control_state.pop(_HEATING_KEY, None)
+            await self.runtime.async_save()
+            return
+        self.preconditioned_for, self.heating_started_at, self.preheat_until = heating
 
     def as_dict(self) -> Dict[str, Any]:
         options = self._options()

@@ -446,3 +446,35 @@ async def test_no_limit_is_sent_after_the_departure_or_without_the_choice():
     await ctl2.async_apply(start)
     await ctl2.async_apply(start + timedelta(minutes=1))
     assert _limit_calls(runtime2) == []
+
+
+async def test_the_heating_survives_a_restart():
+    """An HA restart during the heating: no second start, the limit still follows it."""
+    runtime = _limit_heat_runtime()
+    start = DEPARTURE - timedelta(minutes=19)
+    await EvController(runtime).async_apply(start)
+    heat_starts = [c for c in runtime.hass.services.calls if c[0] == "climate"]
+    assert len(heat_starts) == 1 and "heating" in runtime.control_state
+
+    restarted = EvController(runtime)  # the store kept control_state
+    await restarted.async_apply(start + timedelta(minutes=5))
+    assert [c for c in runtime.hass.services.calls if c[0] == "climate"] == heat_starts
+    assert restarted.preheat_until == DEPARTURE
+    assert len(_limit_calls(runtime)) == 2  # the car may hold its own limit again
+
+
+async def test_a_heating_record_for_a_past_departure_is_dropped():
+    runtime = _limit_heat_runtime()
+    runtime.control_state["heating"] = {
+        "for": (DEPARTURE - timedelta(days=1)).isoformat(),
+        "started": (DEPARTURE - timedelta(days=1, minutes=20)).isoformat(),
+        "preheat_until": None,
+    }
+    ctl = EvController(runtime)
+    await ctl.async_apply(DEPARTURE - timedelta(hours=3))
+    assert "heating" not in runtime.control_state
+    assert ctl.preconditioned_for is None
+
+    runtime.control_state["heating"] = {"for": "garbage"}
+    await EvController(runtime).async_apply(DEPARTURE - timedelta(hours=3))
+    assert "heating" not in runtime.control_state
