@@ -46,11 +46,13 @@ from ..const import (
     CONF_EV_CLIMATE_PLUGGED_ONLY,
     CONF_EV_CLIMATE_TEMP_C,
     CONF_EV_CLIMATE_WHEN,
+    CONF_EV_CONNECTOR_STATUS_ENTITY,
     CONF_EV_CONTROL_MODE,
     CONF_EV_CURRENT_CONTROL,
     CONF_EV_CURRENT_ENTITY,
     CONF_EV_OUTSIDE_TEMP_ENTITY,
     CONF_EV_PHASES,
+    CONF_EV_SOC_ENTITY,
     CONF_EV_SWITCH_ENTITY,
     CONF_EV_SWITCH_INVERTED,
     CONF_EV_WINDOW_HEATING_ENTITY,
@@ -65,6 +67,7 @@ from ..const import (
     DEFAULT_EV_SWITCH_INVERTED,
 )
 from . import backup_guard
+from .car_state import connector_says_full
 from .precondition import PreconditionDecision, decide_precondition
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,6 +84,16 @@ TICK = timedelta(minutes=1)
 # command is not repeated sooner (car clouds answer in minutes).
 LIMIT_LEAD = timedelta(minutes=15)
 LIMIT_SETTLE = timedelta(minutes=10)
+# The car puts its own limit back (80 %) seconds after a heating start
+# (1. 12. 2026: heating 05:31:18, limit 80 % at 05:31:31), and the car
+# integration shows the value it last sent until the car is polled again
+# (9. 12. 2026: 100 % sent with the heating, shown until the car left, while
+# the car held 80 %, drew nothing and left with 88 %). So the limit is sent
+# again once the car had time to put its own back, whatever the entity says.
+HEAT_LIMIT_DELAY = timedelta(minutes=1)
+# While heating, the wallbox says the car stopped drawing though it is this
+# far below the limit: the car holds a lower limit of its own.
+STALLED_BELOW_LIMIT_PCT = 5.0
 # A manual change without a known departure holds this long.
 MANUAL_HOLD_FALLBACK = timedelta(hours=12)
 # Mains phase voltage (CZ, ČSN EN 50160): amps from planned kW.
@@ -114,6 +127,8 @@ class EvController:
         self.last_current_a: Optional[int] = None
         self.last_precondition: Optional[PreconditionDecision] = None
         self.preconditioned_for: Optional[datetime] = None
+        # When the heating for that departure was started.
+        self.heating_started_at: Optional[datetime] = None
         self.last_error: Optional[str] = None
         # Since when a start waits for the box to report Home UPS (car on the
         # backup output).
@@ -183,7 +198,8 @@ class EvController:
             return None
         return state
 
-    def _outside_c(self, entity_id: Optional[str]) -> Optional[float]:
+    def _reading(self, entity_id: Optional[str]) -> Optional[float]:
+        """A number from an entity (a weather entity: its temperature)."""
         if not entity_id:
             return None
         state = self.hass.states.get(entity_id)
@@ -377,6 +393,8 @@ class EvController:
             and self.runtime.charge_override is None
         )
         saved = self.runtime.control_state.get("restore_limit")
+        if await self._reassert_heat_limit(now, options, entity, state, trip):
+            return
         if trip and value < 100:
             if saved is None:
                 self.runtime.control_state["restore_limit"] = value
@@ -389,8 +407,13 @@ class EvController:
             self.runtime.control_state.pop("restore_limit", None)
             await self.runtime.async_save()
             return
-        # The user's target, written into the car when a charge is due: many
-        # cars put their limit back (e.g. to 80 %) after every charge.
+        await self._apply_user_target(now, entity, state, value)
+
+    async def _apply_user_target(self, now: datetime, entity: str, state: Any, value: float) -> None:
+        """The user's target, written into the car when a charge is due.
+
+        Many cars put their limit back (e.g. to 80 %) after every charge.
+        """
         target = self.runtime.user_target_limit()
         plan = self.runtime.last_plan
         if (
@@ -402,22 +425,81 @@ class EvController:
         ):
             await self._set_limit(now, entity, state, target)
 
+    async def _reassert_heat_limit(
+        self, now: datetime, options: Dict[str, Any], entity: str, state: Any, trip: bool
+    ) -> bool:
+        """Send the limit again when the heating start put the car's own back."""
+        limit = self._heat_limit(trip)
+        if not limit or not self._limit_lost_to_heating(now, options, limit):
+            return False
+        _LOGGER.info("EV control: the heating put the car's limit back, setting %s %% again", limit)
+        # Whatever the entity shows: the car integration shows what it sent.
+        await self._send_limit(now, entity, self._limit_step(state, limit))
+        return True
+
+    def _heat_limit(self, trip: bool) -> float:
+        """The limit the car must hold while it heats: 100 % for a trip, else the user's."""
+        if trip:
+            return 100.0
+        return self.runtime.user_target_limit() if self.runtime.set_car_limit() else 0.0
+
+    def _heating_now(self, now: datetime) -> bool:
+        departure = self.preconditioned_for
+        return (
+            self.heating_started_at is not None
+            and departure is not None
+            and now < departure
+            and self.runtime.last_plugged is not False
+        )
+
+    def _limit_lost_to_heating(self, now: datetime, options: Dict[str, Any], limit: float) -> bool:
+        """The car put its own limit back after the heating start."""
+        if not self._heating_now(now) or self.heating_started_at is None:
+            return False
+        due = self.heating_started_at + HEAT_LIMIT_DELAY
+        if now < due:
+            return False
+        last = self._last_limit_cmd
+        if last is None or last[1] < due:
+            return True  # not sent since the car put its own limit back
+        if now - last[1] < LIMIT_SETTLE:
+            return False
+        return self._car_stalled_below(options, limit)
+
+    def _car_stalled_below(self, options: Dict[str, Any], limit: float) -> bool:
+        connector = self.hass.states.get(options.get(CONF_EV_CONNECTOR_STATUS_ENTITY) or "")
+        soc = self._reading(options.get(CONF_EV_SOC_ENTITY))
+        return (
+            connector is not None
+            and connector_says_full(str(connector.state))
+            and soc is not None
+            and soc < limit - STALLED_BELOW_LIMIT_PCT
+        )
+
     @staticmethod
     def _charge_soon(now: datetime, plan: Any) -> bool:
         start = getattr(plan, "next_start", None)
         return start is not None and start - now <= LIMIT_LEAD
 
-    async def _set_limit(self, now: datetime, entity: str, state: Any, value: float) -> None:
-        """Set the car's limit within its range and step, once per settle time."""
+    @staticmethod
+    def _limit_step(state: Any, value: float) -> float:
+        """A limit within the entity's range and on its step."""
         low = float(state.attributes.get("min", 0) or 0)
         high = float(state.attributes.get("max", 100) or 100)
         step = float(state.attributes.get("step", 1) or 1)
-        wanted = min(high, max(low, math.ceil(value / step - 1e-9) * step))
+        return min(high, max(low, math.ceil(value / step - 1e-9) * step))
+
+    async def _set_limit(self, now: datetime, entity: str, state: Any, value: float) -> None:
+        """Set the car's limit within its range and step, once per settle time."""
+        wanted = self._limit_step(state, value)
         if abs(float(state.state) - wanted) < 0.5:
             return
         last = self._last_limit_cmd
         if last is not None and last[0] == wanted and now - last[1] < LIMIT_SETTLE:
             return  # sent; the car cloud has not answered yet
+        await self._send_limit(now, entity, wanted)
+
+    async def _send_limit(self, now: datetime, entity: str, wanted: float) -> None:
         if await self._call("number", "set_value", {"entity_id": entity, "value": wanted}):
             self._last_limit_cmd = (wanted, now)
 
@@ -452,7 +534,7 @@ class EvController:
             when=str(options.get(CONF_EV_CLIMATE_WHEN, DEFAULT_EV_CLIMATE_WHEN)),
             minutes=int(options.get(CONF_EV_CLIMATE_MINUTES, DEFAULT_EV_CLIMATE_MINUTES)),
             cold_c=float(options.get(CONF_EV_CLIMATE_COLD_C, DEFAULT_EV_CLIMATE_COLD_C)),
-            outside_c=self._outside_c(options.get(CONF_EV_OUTSIDE_TEMP_ENTITY)),
+            outside_c=self._reading(options.get(CONF_EV_OUTSIDE_TEMP_ENTITY)),
             plugged=plugged,
             plugged_only=bool(options.get(CONF_EV_CLIMATE_PLUGGED_ONLY, DEFAULT_EV_CLIMATE_PLUGGED_ONLY)),
             already_done_for=self.preconditioned_for,
@@ -471,6 +553,7 @@ class EvController:
             data["hvac_mode"] = hvac
         if await self._call("climate", "set_temperature", data):
             self.preconditioned_for = day.departure
+            self.heating_started_at = now
             if plugged and options.get(CONF_EV_CONTROL_MODE, DEFAULT_EV_CONTROL_MODE) == MODE_WALLBOX:
                 self.preheat_until = day.departure
             window = options.get(CONF_EV_WINDOW_HEATING_ENTITY)

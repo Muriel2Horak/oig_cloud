@@ -359,3 +359,90 @@ async def test_dear_grid_heats_at_six_amps_from_the_home_battery_and_restores():
     await ctl.async_apply(DEPARTURE + timedelta(minutes=1))
     assert not ctl.on_home_battery()
     assert ("number", "set_value", {"entity_id": "number.amps", "value": 16.0}) in runtime.hass.services.calls
+
+
+# ── the car puts its own limit back when the heating starts: 9. 12. 2026 ──
+
+LIMIT_HEAT = {
+    **HEAT,
+    "ev_charge_limit_entity": "number.limit",
+    "ev_connector_status_entity": "sensor.connector",
+    "ev_soc_entity": "sensor.soc",
+}
+
+
+def _limit_heat_runtime():
+    runtime = _heat_runtime(mode="Home UPS")
+    runtime.options = LIMIT_HEAT
+    runtime.hass.states.values.update(
+        {
+            "number.limit": ("80", {"min": 50, "max": 100, "step": 10}),
+            "sensor.connector": "Finishing",
+            "sensor.soc": "100",
+        }
+    )
+    runtime.user_target_limit = lambda: 100.0
+    runtime.set_car_limit = lambda: True
+    return runtime
+
+
+def _limit_calls(runtime):
+    return [c for c in runtime.hass.services.calls if c[0] == "number" and c[2]["entity_id"] == "number.limit"]
+
+
+async def test_the_limit_is_sent_again_after_the_car_put_its_own_back():
+    """9. 12.: 100 % went out with the heating; the car held 80 % and left with 88 %."""
+    runtime = _limit_heat_runtime()
+    ctl = EvController(runtime)
+    start = DEPARTURE - timedelta(minutes=19)
+    await ctl.async_apply(start)
+    assert _limit_calls(runtime) == [("number", "set_value", {"entity_id": "number.limit", "value": 100.0})]
+    # The car integration shows what it sent, the car holds 80 % again.
+    runtime.hass.states.values["number.limit"] = ("100", {"min": 50, "max": 100, "step": 10})
+
+    await ctl.async_apply(start + timedelta(seconds=30))
+    assert len(_limit_calls(runtime)) == 1  # the car has not put its own back yet
+
+    await ctl.async_apply(start + timedelta(minutes=1))
+    assert len(_limit_calls(runtime)) == 2
+
+    await ctl.async_apply(start + timedelta(minutes=2))
+    assert len(_limit_calls(runtime)) == 2  # once, not every minute
+
+
+async def test_a_car_that_stops_drawing_below_the_limit_gets_it_again():
+    runtime = _limit_heat_runtime()
+    ctl = EvController(runtime)
+    start = DEPARTURE - timedelta(minutes=19)
+    await ctl.async_apply(start)
+    await ctl.async_apply(start + timedelta(minutes=1))
+    runtime.hass.states.values["number.limit"] = ("100", {"min": 50, "max": 100, "step": 10})
+    runtime.hass.states.values["sensor.connector"] = "SuspendedEV"
+
+    runtime.hass.states.values["sensor.soc"] = "97"  # near full: the car may rest
+    await ctl.async_apply(start + timedelta(minutes=12))
+    assert len(_limit_calls(runtime)) == 2
+
+    runtime.hass.states.values["sensor.soc"] = "88"
+    await ctl.async_apply(start + timedelta(minutes=13))
+    assert len(_limit_calls(runtime)) == 3
+    await ctl.async_apply(start + timedelta(minutes=15))
+    assert len(_limit_calls(runtime)) == 3  # not sooner than the car cloud answers
+
+
+async def test_no_limit_is_sent_after_the_departure_or_without_the_choice():
+    runtime = _limit_heat_runtime()
+    ctl = EvController(runtime)
+    start = DEPARTURE - timedelta(minutes=19)
+    await ctl.async_apply(start)
+    runtime.hass.states.values["number.limit"] = ("80", {"min": 50, "max": 100, "step": 10})
+    runtime.last_plugged = False  # the car left
+    await ctl.async_apply(start + timedelta(minutes=5))
+    assert len(_limit_calls(runtime)) == 1
+
+    runtime2 = _limit_heat_runtime()
+    runtime2.set_car_limit = lambda: False
+    ctl2 = EvController(runtime2)
+    await ctl2.async_apply(start)
+    await ctl2.async_apply(start + timedelta(minutes=1))
+    assert _limit_calls(runtime2) == []
