@@ -7,6 +7,11 @@ CONF_ENABLE_STATISTICS = "enable_statistics"
 CONF_ENABLE_PRICING = "enable_pricing"  # Sjednoceno: pricing + spotové ceny
 CONF_ENABLE_CHMU_WARNINGS = "enable_chmu_warnings"  # ČHMÚ meteorologická varování
 CONF_SPOT_PRICES_UPDATE_INTERVAL = "spot_prices_update_interval"
+# Optional grid meter readings from the distributor (e.g. ČEZ Distribuce PND via
+# the cez_pnd integration): a recorder statistic ID or an energy entity ID.
+# Empty = OIG data only, exactly as before.
+CONF_GRID_METER_IMPORT_STATISTIC = "grid_meter_import_statistic"
+CONF_GRID_METER_EXPORT_STATISTIC = "grid_meter_export_statistic"
 OTE_SPOT_PRICE_CACHE_FILE = "oig_ote_spot_prices.json"
 CONF_UPDATE_INTERVAL = "update_interval"
 CONF_USERNAME = "username"

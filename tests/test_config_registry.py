@@ -251,6 +251,8 @@ def test_pricing_section_has_distributor_selector_and_confirmed_price_fields():
         # Relocated from pricing_supplier (UX-SPEC §3/§4, owner correction
         # round 2) — see test_distribution_fee_and_vat_rate_moved_to_pricing_section.
         "distribution_fee_vt_kwh", "distribution_fee_nt_kwh", "vat_rate",
+        # Optional distributor meter readings (grid_metering).
+        "grid_meter_import_statistic", "grid_meter_export_statistic",
     }
     assert pricing["confirmed_distribution_distributor"].section == "pricing"
     assert pricing["confirmed_distribution_distributor"].enum

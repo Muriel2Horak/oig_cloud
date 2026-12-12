@@ -9,6 +9,7 @@
     },
     "error": {
       "api_key_required_for_frequent_updates": "⚠️ Pro aktualizaci každé 4 hodiny nebo každou hodinu je vyžadován API klíč z Forecast.Solar",
+      "invalid_statistic_id": "Neplatné ID: zadejte statistiku ve tvaru domena:nazev (např. cez_pnd:859182400000000000_consumption) nebo entitu sensor.nazev.",
       "solcast_api_key_required": "⚠️ Je vyžadován API klíč pro Solcast",
       "solcast_site_id_required": "⚠️ Je vyžadováno Solcast site ID",
       "cannot_connect": "Nepodařilo se připojit k OIG Cloud API",
@@ -268,6 +269,8 @@
           "fixed_price_nt_kwh": "Fixní nákupní cena NT (CZK/kWh)",
           "fixed_price_vt_kwh": "Fixní nákupní cena VT (CZK/kWh)",
           "go_back": "⬅️ Chci se vrátit zpět (zaškrtnout + kliknout Odeslat)",
+          "grid_meter_export_statistic": "Dodávka podle elektroměru distributora (statistika nebo entita)",
+          "grid_meter_import_statistic": "Odběr podle elektroměru distributora (statistika nebo entita)",
           "tariff_count": "Počet tarifů",
           "tariff_nt_start_weekday": "NT začátek pracovní den (hodina1,hodina2)",
           "tariff_nt_start_weekend": "NT začátek víkend (hodina1,hodina2)",
@@ -281,6 +284,8 @@
           "fixed_price_nt_kwh": "Fixní nákupní cena NT bez DPH a distribuce.",
           "fixed_price_vt_kwh": "Fixní nákupní cena VT bez DPH a distribuce.",
           "go_back": "Zaškrtněte toto políčko a stiskněte tlačítko 'Odeslat' - vrátíte se o krok zpět",
+          "grid_meter_export_statistic": "Volitelné. ID statistiky dodávky do sítě, např. cez_pnd:<EAN>_production. Prázdné = jen data OIG.",
+          "grid_meter_import_statistic": "Volitelné. ID statistiky odběru z elektroměru, např. cez_pnd:<EAN>_consumption z integrace ČEZ Distribuce PND, nebo energetická entita se statistikami. Hodiny, které distributor naměří (obvykle druhý den), nahradí data OIG a náklady se přepočítají. Prázdné = jen data OIG.",
           "tariff_count": "💡 Klikněte 'Odeslat' pro zobrazení parametrů podle počtu tarifů",
           "tariff_nt_start_weekday": "Začátek NT v pracovní den. Formát: hodina1,hodina2 (např. '22,2' = 22:00 večer a 02:00 ráno)",
           "tariff_nt_start_weekend": "Začátek NT o víkendu. Formát: hodina1,hodina2 (např. '0' = NT celý den)",
@@ -698,6 +703,8 @@
           "fixed_price_nt_kwh": "Fixní nákupní cena NT (CZK/kWh)",
           "fixed_price_vt_kwh": "Fixní nákupní cena VT (CZK/kWh)",
           "go_back": "⬅️ Chci se vrátit zpět (zaškrtnout + kliknout Odeslat)",
+          "grid_meter_export_statistic": "Dodávka podle elektroměru distributora (statistika nebo entita)",
+          "grid_meter_import_statistic": "Odběr podle elektroměru distributora (statistika nebo entita)",
           "tariff_count": "Počet tarifů",
           "tariff_nt_start_weekday": "NT začátek pracovní den (hodina1,hodina2)",
           "tariff_nt_start_weekend": "NT začátek víkend (hodina1,hodina2)",
@@ -711,6 +718,8 @@
           "fixed_price_nt_kwh": "Fixní nákupní cena NT bez DPH a distribuce.",
           "fixed_price_vt_kwh": "Fixní nákupní cena VT bez DPH a distribuce.",
           "go_back": "Zaškrtněte toto políčko a stiskněte tlačítko 'Odeslat' - vrátíte se o krok zpět",
+          "grid_meter_export_statistic": "Volitelné. ID statistiky dodávky do sítě, např. cez_pnd:<EAN>_production. Prázdné = jen data OIG.",
+          "grid_meter_import_statistic": "Volitelné. ID statistiky odběru z elektroměru, např. cez_pnd:<EAN>_consumption z integrace ČEZ Distribuce PND, nebo energetická entita se statistikami. Hodiny, které distributor naměří (obvykle druhý den), nahradí data OIG a náklady se přepočítají. Prázdné = jen data OIG.",
           "tariff_count": "💡 Klikněte 'Odeslat' pro zobrazení parametrů podle počtu tarifů",
           "tariff_nt_start_weekday": "Začátek NT v pracovní den. Formát: hodina1,hodina2 (např. '22,2' = 22:00 večer a 02:00 ráno)",
           "tariff_nt_start_weekend": "Začátek NT o víkendu. Formát: hodina1,hodina2 (např. '0' = NT celý den)",
@@ -872,6 +881,7 @@
     "error": {
       "invalid_auth": "Neplatné přihlašovací údaje",
       "cannot_connect": "Nepodařilo se připojit k OIG Cloud API",
+      "invalid_statistic_id": "Neplatné ID: zadejte statistiku ve tvaru domena:nazev (např. cez_pnd:859182400000000000_consumption) nebo entitu sensor.nazev.",
       "live_data_not_enabled": "V OIG Cloud aplikaci nejsou zapnutá 'Živá data'. Zapněte je v nastavení aplikace!",
       "unknown": "Neočekávaná chyba"
     }

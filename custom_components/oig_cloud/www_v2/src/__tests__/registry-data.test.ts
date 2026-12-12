@@ -227,6 +227,8 @@ const ALL_REGISTRY_KEYS: Record<string, string[]> = {
     // correction round 2 — distribution does not belong in the supplier
     // contract's step; key names unchanged, config_registry.py).
     'distribution_fee_vt_kwh', 'distribution_fee_nt_kwh', 'vat_rate',
+    // Optional distributor meter readings (grid_metering).
+    'grid_meter_import_statistic', 'grid_meter_export_statistic',
   ],
   pricing_supplier: [
     'spot_pricing_model', 'spot_positive_fee_percent', 'spot_positive_fee_percent_nt',

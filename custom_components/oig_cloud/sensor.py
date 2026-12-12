@@ -120,8 +120,17 @@ def _get_expected_sensor_types(hass: HomeAssistant, entry: ConfigEntry) -> set[s
         if option_key and entry.options.get(option_key, False):
             expected.add(sensor_type)
 
+    # Distributor meter readings: only for flows with a configured source.
+    expected.update(_expected_grid_metering_types(entry))
+
     _LOGGER.debug("Expected %s sensor types based on configuration", len(expected))
     return expected
+
+
+def _expected_grid_metering_types(entry: ConfigEntry) -> set[str]:
+    from .grid_metering.entities import expected_sensor_types
+
+    return expected_sensor_types(entry.options)
 
 
 async def _cleanup_renamed_sensors(
@@ -1546,6 +1555,35 @@ def _create_ev_sensors(hass: HomeAssistant, entry: ConfigEntry) -> List[Any]:
         return []
 
 
+def _setup_grid_metering(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: Any, box_id: str
+) -> Optional[Any]:
+    """Start distributor meter reconciliation when a source is configured.
+
+    Without ``grid_meter_import_statistic``/``grid_meter_export_statistic`` this
+    does nothing and every grid figure stays on OIG data, as before.
+    """
+    from .grid_metering.manager import GridMeteringManager, configured_sources
+
+    sources = configured_sources(entry.options)
+    if not sources:
+        return None
+    manager = GridMeteringManager(hass, box_id, sources)
+    setattr(coordinator, "grid_metering", manager)
+    entry.async_on_unload(manager.async_stop)
+    start_background(hass, manager.async_start(), "oig_cloud_grid_metering_start")
+    _LOGGER.info("Grid metering from distributor readings enabled: %s", sources)
+    return manager
+
+
+def _create_grid_metering_sensors(coordinator: Any, manager: Optional[Any]) -> List[Any]:
+    if manager is None:
+        return []
+    from .grid_metering.entities import create_sensors
+
+    return list(create_sensors(coordinator, manager))
+
+
 def _create_boiler_sensors(hass: HomeAssistant, entry: ConfigEntry) -> List[Any]:
     boiler_enabled = entry.options.get("enable_boiler", False)
     _LOGGER.info("Boiler module enabled: %s", boiler_enabled)
@@ -1820,6 +1858,20 @@ async def async_setup_entry(  # noqa: C901
     # Třída: OigCloudComputedSensor (shared energy cache)
     # ================================================================
     deferred_factories.append(lambda: _create_grid_cost_sensors(coordinator, entry))
+    await asyncio.sleep(0)
+
+    # ================================================================
+    # SECTION 9c: GRID METERING (kategorie: "grid_metering")
+    # ================================================================
+    # Distributor meter readings (e.g. ČEZ PND) replace OIG hours they cover;
+    # only when grid_meter_*_statistic is configured.
+    # Device: analytics_device_info (Analytics & Predictions {box_id})
+    # Třída: OigGridMeteringSensor
+    # ================================================================
+    grid_metering = _setup_grid_metering(hass, entry, coordinator, inverter_sn)
+    deferred_factories.append(
+        lambda: _create_grid_metering_sensors(coordinator, grid_metering)
+    )
     await asyncio.sleep(0)
 
     # ================================================================
