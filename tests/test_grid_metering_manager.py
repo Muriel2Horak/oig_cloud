@@ -446,3 +446,18 @@ def test_entity_cleanup_keeps_metering_sensors_only_for_configured_flows():
     entry.options = {"grid_meter_export_statistic": PND_EXPORT}
     kept = sensor_platform._get_expected_sensor_types(hass, entry) & metering
     assert kept == {t for t in metering if t.startswith("grid_export") or t == "grid_metered_export_month"}
+
+
+async def test_refresh_saves_the_ledger_but_single_steps_do_not(prague):
+    store = FakeStore()
+    recorder = FakeRecorder()
+    recorder.series[PND_IMPORT] = _series(DEC_11, 1.0)
+    manager = await _manager(prague, recorder=recorder, store=store)
+    _book_oig_costs(manager, DEC_11, kwh=1.1, price=4.0)
+    assert store.saved is None
+
+    await manager.async_refresh(NOW)
+
+    hours = store.saved["hours"]
+    assert len(hours) == 24
+    assert all(values[7] == 1.0 for values in hours.values())  # distributor kWh kept
