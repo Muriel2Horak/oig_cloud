@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
-from typing import List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 HourMap = Mapping[datetime, float]
 
@@ -168,6 +168,20 @@ def changed_days(previous: HourMap, current: HourMap, tz: tzinfo) -> List[date]:
         if old is None or new is None or abs(old - new) > _CHANGE_TOLERANCE_KWH:
             days.add(local_date(hour, tz))
     return sorted(days)
+
+
+def with_quarter_sums(
+    hourly: HourMap, quarters: Mapping[datetime, Sequence[float]]
+) -> Dict[datetime, float]:
+    """Hourly readings, with every fully measured quarter-hour set summed in.
+
+    The quarter-hours win: they cover hours the hourly statistic missed (the
+    distributor's store fills gaps across downloads) and agree with it elsewhere.
+    """
+    merged = dict(hourly)
+    for hour, values in quarters.items():
+        merged[hour] = round(sum(values), 6)
+    return merged
 
 
 def build_flow_report(

@@ -8,6 +8,10 @@ energy entity with statistics) and the box's own grid counters
 or days late, so every refresh re-reads this and the previous month: hours the
 distributor delivered since the last refresh replace the OIG values, and the
 grid cost ledger re-prices them.
+
+For cez_pnd sources the stored quarter-hours are read too (cez_pnd.py): fully
+measured hours are then priced per quarter, and the refresh also runs shortly
+after cez_pnd announces new readings.
 """
 
 from __future__ import annotations
@@ -15,15 +19,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later, async_track_time_change
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from ..const import CONF_GRID_METER_EXPORT_STATISTIC, CONF_GRID_METER_IMPORT_STATISTIC
+from . import cez_pnd
 from .ledger import EXPORT, IMPORT, CostDelta, Correction, GridCostLedger
 from .reconcile import (
     HOUR,
@@ -34,6 +39,7 @@ from .reconcile import (
     local_midnight_utc,
     month_start,
     previous_month_start,
+    with_quarter_sums,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -45,6 +51,9 @@ SAVE_DELAY_SECONDS = 120
 # hour; refreshing at :20 picks them up together with any new distributor data.
 REFRESH_MINUTE = 20
 STARTUP_REFRESH_DELAY_SECONDS = 120
+# After cez_pnd announces new readings, give the recorder time to commit the
+# hourly statistics it imported in the same run.
+EVENT_REFRESH_DELAY_SECONDS = 60
 # Integration steps kept while the saved ledger loads (a few minutes of ticks).
 _MAX_PENDING_STEPS = 1000
 
@@ -67,6 +76,7 @@ _OIG_COUNTERS = {IMPORT: "ac_in_ac_ad", EXPORT: "ac_in_ac_pd"}
 HourSeries = Dict[datetime, float]
 FetchResult = Tuple[Dict[str, HourSeries], Dict[str, str]]
 FetchFunc = Callable[[List[str], datetime, datetime], Awaitable[FetchResult]]
+QuarterFetchFunc = Callable[[str, date, date], Awaitable[Dict[str, cez_pnd.QuarterSeries]]]
 
 
 def configured_sources(options: Mapping[str, Any]) -> Dict[str, str]:
@@ -144,6 +154,8 @@ class FlowView:
     oig_statistic_id: str
     status: str
     report: Optional[FlowReport]
+    # Hours this month priced from the distributor's quarter-hours.
+    quarter_hours: int = 0
     # Days whose readings changed at the latest refresh that changed anything.
     recalculated_days: Tuple[date, ...] = ()
     recalculated_at: Optional[datetime] = None
@@ -166,6 +178,7 @@ class GridMeteringManager:
         *,
         store: Optional[Any] = None,
         fetch: Optional[FetchFunc] = None,
+        quarter_fetch: Optional[QuarterFetchFunc] = None,
     ) -> None:
         self.hass = hass
         self.box_id = box_id
@@ -174,6 +187,13 @@ class GridMeteringManager:
         self.snapshot: Optional[MeteringSnapshot] = None
         self._store = store or Store(hass, STORE_VERSION, STORE_KEY.format(box_id=box_id))
         self._fetch: FetchFunc = fetch or self._fetch_from_recorder
+        self._quarter_fetch: QuarterFetchFunc = quarter_fetch or self._quarters_from_cez_pnd
+        # Flow -> EAN for cez_pnd sources, whose quarter-hours can be read.
+        self._eans: Dict[str, str] = {
+            flow: ean
+            for flow, statistic_id in self.sources.items()
+            if (ean := cez_pnd.ean_for(statistic_id, flow)) is not None
+        }
         self._distributor: Dict[str, HourSeries] = {}
         self._recalculated: Dict[str, Tuple[datetime, Tuple[date, ...]]] = {}
         self._listeners: List[Callable[[], None]] = []
@@ -181,6 +201,7 @@ class GridMeteringManager:
         self._pending: List[Tuple[datetime, CostDelta]] = []
         self._loaded = False
         self._stopped = False
+        self._event_refresh: Optional[Callable[[], None]] = None
         self._refresh_lock = asyncio.Lock()
 
     @property
@@ -204,6 +225,12 @@ class GridMeteringManager:
                 self.hass, STARTUP_REFRESH_DELAY_SECONDS, self._scheduled_refresh
             )
         )
+        if self._eans:
+            self._unsubs.append(
+                self.hass.bus.async_listen(
+                    cez_pnd.EVENT_INTERVALS_UPDATED, self._on_intervals_updated
+                )
+            )
 
     async def async_load(self) -> None:
         try:
@@ -221,11 +248,27 @@ class GridMeteringManager:
         self._stopped = True
         while self._unsubs:
             self._unsubs.pop()()
+        if self._event_refresh is not None:
+            self._event_refresh()
+            self._event_refresh = None
         if self._loaded:
             await self._store.async_save(self.ledger.to_dict())
 
     async def _scheduled_refresh(self, _now: Any = None) -> None:
+        if self._stopped:
+            return
         await self.async_refresh()
+
+    @callback
+    def _on_intervals_updated(self, event: Event) -> None:
+        """cez_pnd stored new readings for one of our meters: recalculate soon."""
+        if self._stopped or str(event.data.get("ean")) not in self._eans.values():
+            return
+        if self._event_refresh is not None:
+            self._event_refresh()
+        self._event_refresh = async_call_later(
+            self.hass, EVENT_REFRESH_DELAY_SECONDS, self._scheduled_refresh
+        )
 
     # --- listeners ---------------------------------------------------------
 
@@ -295,6 +338,28 @@ class GridMeteringManager:
             read_hourly_energy, self.hass, statistic_ids, start, end
         )
 
+    async def _quarters_from_cez_pnd(
+        self, ean: str, first: date, last: date
+    ) -> Dict[str, cez_pnd.QuarterSeries]:
+        return await cez_pnd.async_read_quarters(self.hass, ean, first, last)
+
+    async def _read_quarters(self, now: datetime) -> Dict[str, cez_pnd.QuarterSeries]:
+        """Stored quarter-hours of the refresh window, per flow; {} when unavailable."""
+        today = now.astimezone(self.tz).date()
+        first = previous_month_start(today)
+        last = today - timedelta(days=1)
+        quarters: Dict[str, cez_pnd.QuarterSeries] = {}
+        for ean in sorted(set(self._eans.values())):
+            try:
+                data = await self._quarter_fetch(ean, first, last)
+            except Exception as err:  # older fork, cez_pnd busy or not loaded
+                _LOGGER.debug("cez_pnd quarter-hours not read: %s", err)
+                continue
+            for flow, flow_ean in self._eans.items():
+                if flow_ean == ean:
+                    quarters[flow] = data.get(flow, {})
+        return quarters
+
     async def async_refresh(self, now: Optional[datetime] = None) -> Optional[MeteringSnapshot]:
         """Re-read this and the previous month and recalculate everything."""
         async with self._refresh_lock:
@@ -310,8 +375,15 @@ class GridMeteringManager:
             except Exception as err:
                 _LOGGER.warning("Grid meter statistics not read: %s", err)
                 return self.snapshot
+            quarters = await self._read_quarters(now)
             flows = {
-                flow: self._refresh_flow(flow, series, status, window_start, now)
+                flow: self._refresh_flow(
+                    flow,
+                    series,
+                    status,
+                    quarters.get(flow, {}),
+                    (window_start, now),
+                )
                 for flow in self.sources
             }
             if self._loaded:
@@ -326,20 +398,23 @@ class GridMeteringManager:
         flow: str,
         series: Mapping[str, HourSeries],
         status: Mapping[str, str],
-        window_start: datetime,
-        now: datetime,
+        quarters: cez_pnd.QuarterSeries,
+        window: Tuple[datetime, datetime],
     ) -> FlowView:
+        window_start, now = window
         statistic_id = self.sources[flow]
         oig_id = oig_statistic_id(self.box_id, flow)
         source_status = status.get(statistic_id, STATUS_ERROR)
         recalculated: List[date] = []
-        if source_status in _READINGS_KNOWN:
+        if source_status in _READINGS_KNOWN or quarters:
             # A statistic that does not exist yet (cez_pnd not imported) simply
             # has no readings; a wrong unit or a failed read tells us nothing.
-            distributor = series.get(statistic_id, {})
+            distributor = with_quarter_sums(series.get(statistic_id, {}), quarters)
             recalculated = self._remember_readings(flow, distributor)
             if self._loaded:
-                self.ledger.apply_distributor(flow, distributor, window_start, now + HOUR)
+                self.ledger.apply_distributor(
+                    flow, distributor, window_start, now + HOUR, quarters
+                )
         else:
             distributor = self._distributor.get(flow, {})
         if recalculated:
@@ -351,12 +426,14 @@ class GridMeteringManager:
             )
         recalculated_at, recalculated_days = self._recalculated.get(flow, (None, ()))
         report = build_flow_report(series.get(oig_id, {}), distributor, now, self.tz)
+        month_begin = local_midnight_utc(month_start(now.astimezone(self.tz).date()), self.tz)
         return FlowView(
             flow=flow,
             statistic_id=statistic_id,
             oig_statistic_id=oig_id,
             status=source_status,
             report=report,
+            quarter_hours=sum(1 for hour in quarters if hour >= month_begin),
             recalculated_days=recalculated_days,
             recalculated_at=recalculated_at,
         )

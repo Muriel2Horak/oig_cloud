@@ -141,6 +141,7 @@ class OigGridMeteringSensor(OigCloudSensor):
                     "distributor_kwh": report.month.distributor_kwh,
                     "oig_kwh": report.month.oig_kwh,
                     "distributor_hours": report.month.distributor_hours,
+                    "distributor_quarter_hours": view.quarter_hours,
                     "oig_hours": report.month.oig_hours,
                 }
             )
