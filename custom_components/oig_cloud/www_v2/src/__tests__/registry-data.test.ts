@@ -207,6 +207,8 @@ const ALL_REGISTRY_KEYS: Record<string, string[]> = {
   boiler: [
     'boiler_volume_l', 'boiler_temp_sensor_top', 'boiler_temp_sensor_bottom',
     'boiler_enable_second_thermometer', 'boiler_current_power_entity',
+    'boiler_heater_switch_entity', 'boiler_alt_heater_switch_entity', 'boiler_circulation_pump_switch_entity',
+    'boiler_circulation_presence_entity',
     'boiler_alt_energy_sensor', 'boiler_alt_energy_daily', 'boiler_alt_cost_kwh',
     'boiler_has_alternative_heating', 'boiler_target_temp_c', 'boiler_deadline_time',
     'boiler_alt_source_type', 'boiler_battery_cycle_cost_czk_kwh',
@@ -225,6 +227,8 @@ const ALL_REGISTRY_KEYS: Record<string, string[]> = {
     // correction round 2 — distribution does not belong in the supplier
     // contract's step; key names unchanged, config_registry.py).
     'distribution_fee_vt_kwh', 'distribution_fee_nt_kwh', 'vat_rate',
+    // Optional distributor meter readings (grid_metering).
+    'grid_meter_import_statistic', 'grid_meter_export_statistic',
   ],
   pricing_supplier: [
     'spot_pricing_model', 'spot_positive_fee_percent', 'spot_positive_fee_percent_nt',
@@ -292,6 +296,8 @@ const ALL_ENUM_FIELDS: Record<string, { values: readonly string[]; skipValues?: 
   spot_pricing_model: { values: ['percentage', 'fixed', 'fixed_prices'] },
   export_pricing_model: { values: ['percentage', 'fixed', 'fixed_prices'] },
   data_source_mode: { values: ['cloud_only', 'local_only', 'hybrid'], skipValues: ['hybrid'] },
+  ev_control_mode: { values: ['none', 'wallbox', 'car'] },
+  ev_climate_when: { values: ['off', 'cold', 'always', 'calendar'] },
 };
 
 describe('enum-value label completeness guard (live-walk defect 1)', () => {

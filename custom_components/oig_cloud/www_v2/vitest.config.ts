@@ -1,6 +1,10 @@
 import { defineConfig } from 'vitest/config';
 import { resolve } from 'path';
 
+// The dashboard shows Czech local times; pin the test clock to the house's time zone so
+// results don't depend on the machine (CI runs in UTC). Workers inherit this env.
+process.env.TZ = 'Europe/Prague';
+
 export default defineConfig({
   test: {
     globals: true,

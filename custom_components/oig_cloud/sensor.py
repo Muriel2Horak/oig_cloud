@@ -10,7 +10,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .shared.background import start_background
-from .const import DOMAIN
+from .const import CONF_ENABLE_EV, DOMAIN
 from .entities.ai_eval_sensor import OigCloudAiEvalSensor
 from .entities.ai_status_sensor import OigCloudAiStatusSensor
 from .entities.base_sensor import resolve_box_id
@@ -120,8 +120,17 @@ def _get_expected_sensor_types(hass: HomeAssistant, entry: ConfigEntry) -> set[s
         if option_key and entry.options.get(option_key, False):
             expected.add(sensor_type)
 
+    # Distributor meter readings: only for flows with a configured source.
+    expected.update(_expected_grid_metering_types(entry))
+
     _LOGGER.debug("Expected %s sensor types based on configuration", len(expected))
     return expected
+
+
+def _expected_grid_metering_types(entry: ConfigEntry) -> set[str]:
+    from .grid_metering.entities import expected_sensor_types
+
+    return expected_sensor_types(entry.options)
 
 
 async def _cleanup_renamed_sensors(
@@ -168,6 +177,14 @@ async def _cleanup_renamed_sensors(
 
         if _is_boiler_entity(entity_id, sensor_type):
             if sensor_type in SENSOR_TYPES or boiler_enabled:
+                continue
+            removed += _remove_entity_entry(entity_reg, entity_entry, sensor_type)
+            continue
+
+        if sensor_type.startswith("ev_"):
+            # The car's sensors (ev/sensors.py) live outside SENSOR_TYPES and
+            # follow the enable_ev flag, like the boiler module's.
+            if (getattr(entry, "options", None) or {}).get(CONF_ENABLE_EV, False):
                 continue
             removed += _remove_entity_entry(entity_reg, entity_entry, sensor_type)
             continue
@@ -1519,6 +1536,54 @@ def _create_grid_cost_sensors(
     return sensors
 
 
+def _create_ev_sensors(hass: HomeAssistant, entry: ConfigEntry) -> List[Any]:
+    """The car's charging plan sensor, when the car is enabled and set up."""
+    if not entry.options.get(CONF_ENABLE_EV, False):
+        return []
+    try:
+        from .ev.runtime import get_ev_runtime
+        from .ev.sensors import EvChargingPlanSensor
+
+        runtime = get_ev_runtime(hass, entry.entry_id)
+        box_id = entry.options.get("box_id")
+        if runtime is None or not (isinstance(box_id, str) and box_id.isdigit()):
+            _LOGGER.warning("EV runtime or box id missing - skipping the car sensor")
+            return []
+        return [EvChargingPlanSensor(runtime, box_id=box_id)]
+    except Exception as err:
+        _LOGGER.error("Error initializing the car sensor: %s", err, exc_info=True)
+        return []
+
+
+def _setup_grid_metering(
+    hass: HomeAssistant, entry: ConfigEntry, coordinator: Any, box_id: str
+) -> Optional[Any]:
+    """Start distributor meter reconciliation when a source is configured.
+
+    Without ``grid_meter_import_statistic``/``grid_meter_export_statistic`` this
+    does nothing and every grid figure stays on OIG data, as before.
+    """
+    from .grid_metering.manager import GridMeteringManager, configured_sources
+
+    sources = configured_sources(entry.options)
+    if not sources:
+        return None
+    manager = GridMeteringManager(hass, box_id, sources)
+    setattr(coordinator, "grid_metering", manager)
+    entry.async_on_unload(manager.async_stop)
+    start_background(hass, manager.async_start(), "oig_cloud_grid_metering_start")
+    _LOGGER.info("Grid metering from distributor readings enabled: %s", sources)
+    return manager
+
+
+def _create_grid_metering_sensors(coordinator: Any, manager: Optional[Any]) -> List[Any]:
+    if manager is None:
+        return []
+    from .grid_metering.entities import create_sensors
+
+    return list(create_sensors(coordinator, manager))
+
+
 def _create_boiler_sensors(hass: HomeAssistant, entry: ConfigEntry) -> List[Any]:
     boiler_enabled = entry.options.get("enable_boiler", False)
     _LOGGER.info("Boiler module enabled: %s", boiler_enabled)
@@ -1796,6 +1861,20 @@ async def async_setup_entry(  # noqa: C901
     await asyncio.sleep(0)
 
     # ================================================================
+    # SECTION 9c: GRID METERING (kategorie: "grid_metering")
+    # ================================================================
+    # Distributor meter readings (e.g. ČEZ PND) replace OIG hours they cover;
+    # only when grid_meter_*_statistic is configured.
+    # Device: analytics_device_info (Analytics & Predictions {box_id})
+    # Třída: OigGridMeteringSensor
+    # ================================================================
+    grid_metering = _setup_grid_metering(hass, entry, coordinator, inverter_sn)
+    deferred_factories.append(
+        lambda: _create_grid_metering_sensors(coordinator, grid_metering)
+    )
+    await asyncio.sleep(0)
+
+    # ================================================================
     # SECTION 10: ČHMÚ WEATHER WARNINGS (kategorie: "chmu_warnings")
     # ================================================================
     # Meteorologická varování ČHMÚ - volitelné (enable_chmu_warnings flag)
@@ -1815,6 +1894,15 @@ async def async_setup_entry(  # noqa: C901
     # Třída: BoilerSensor* (13 senzorů)
     # ================================================================
     deferred_factories.append(lambda: _create_boiler_sensors(hass, entry))
+
+    # ================================================================
+    # SECTION 12: CAR CHARGING PLAN (kategorie: "ev")
+    # ================================================================
+    # Plán nabíjení auta - volitelné (enable_ev flag)
+    # Device: OIG Elektroauto (samostatné zařízení)
+    # Třída: EvChargingPlanSensor
+    # ================================================================
+    deferred_factories.append(lambda: _create_ev_sensors(hass, entry))
 
     # ================================================================
     # PERFORMANCE FIX: Register all sensors at once instead of 17 separate calls

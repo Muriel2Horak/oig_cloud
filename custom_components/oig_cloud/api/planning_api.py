@@ -22,7 +22,7 @@ import importlib
 import json
 import logging
 import os
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any
 
@@ -74,30 +74,79 @@ def _load_presets() -> dict[str, Any]:
     return _presets_cache
 
 
+@dataclass(frozen=True)
+class _SimSeries:
+    """The per-slot inputs of one simulation."""
+
+    prices: Any
+    solar: Any
+    consumption: Any
+    export_prices: Any = None
+
+
+def _series_error(series: _SimSeries) -> str | None:
+    if not all(isinstance(x, list) for x in (series.prices, series.solar, series.consumption)):
+        return "prices/solar/consumption must be arrays"
+    n = len(series.prices)
+    if n == 0 or n != len(series.solar) or n != len(series.consumption):
+        return "prices/solar/consumption must be equal-length, non-empty"
+    if n > MAX_SIMULATE_INTERVALS:
+        return f"Series too long ({n} > {MAX_SIMULATE_INTERVALS} intervals)"
+    exports = series.export_prices
+    if exports is not None and (not isinstance(exports, list) or len(exports) != n):
+        return "export_prices must match prices length"
+    return None
+
+
+def _export_limit_w(cfg: dict[str, Any]) -> float:
+    return max(0.0, float(cfg.get("proxy_export_limit_w", 0) or 0))
+
+
+def _simulated_actions(cfg: dict[str, Any]) -> set[str]:
+    """HOLD and EXPORT only for a simulated install the proxy controls locally;
+    a cloud-only install keeps the two-action plan."""
+    local = bool(cfg.get("control_via_proxy")) and bool(cfg.get("local_route_available", True))
+    actions = {"discharge", "charge"}
+    if local and cfg.get("battery_hold_planning"):
+        actions.add("hold")
+    if local and cfg.get("battery_export_planning") and _export_limit_w(cfg) > 0:
+        actions.add("export")
+    return actions
+
+
+def _optional_list(values: Any) -> list[float] | None:
+    return None if values is None else list(values)
+
+
+def _list_or_empty(values: Any) -> list[float]:
+    return list(values) if values else []
+
+
 def _build_planner_inputs(
-    prices: list[float],
-    solar: list[float],
-    consumption: list[float],
+    series: _SimSeries,
     soc_start_kwh: float,
     config_overrides: dict[str, Any],
     defaults: dict[str, Any],
 ) -> PlannerInputs:
     cfg = dict(defaults)
     cfg.update(config_overrides or {})
-    n = len(prices)
     return PlannerInputs(
         current_soc_kwh=soc_start_kwh,
         max_capacity_kwh=float(cfg["max_capacity_kwh"]),
         hw_min_kwh=float(cfg["hw_min_kwh"]),
         planning_min_percent=float(cfg["planning_min_percent"]),
         charge_rate_kw=float(cfg["charge_rate_kw"]),
-        intervals=[{"index": i} for i in range(n)],
-        prices=list(prices),
-        solar_forecast=list(solar),
-        load_forecast=list(consumption),
+        intervals=[{"index": i} for i in range(len(series.prices))],
+        prices=list(series.prices),
+        solar_forecast=list(series.solar),
+        load_forecast=list(series.consumption),
+        export_prices=_optional_list(series.export_prices),
         battery_wear_czk_per_kwh=float(
             cfg.get("battery_wear_czk_per_kwh", DEFAULT_BOILER_BATTERY_CYCLE_COST)
         ),
+        action_set=_simulated_actions(cfg),
+        export_kwh_per_slot=_export_limit_w(cfg) / 4000.0,
+        bat_min_change_cost_czk=max(0.0, float(cfg.get("bat_min_change_cost_czk", 0.1))),
     )
 
 
@@ -122,6 +171,7 @@ def _planner_result_to_response(inputs: PlannerInputs, preset_id: str | None) ->
         "horizon_intervals": len(inputs.intervals),
         "interval_minutes": 15,
         "prices": list(inputs.prices),
+        "export_prices": _list_or_empty(inputs.export_prices),
         "timeline": timeline,
         "summary": {
             "total_cost_czk": round(result.total_cost, 4),
@@ -188,6 +238,9 @@ class OIGCloudPlannerSimulateView(HomeAssistantView):
                         {"error": f"Unknown preset '{preset_id}'"}, status=400
                     )
                 prices = preset["prices"]
+                export_prices = payload.get(
+                    "export_prices", preset.get("export_prices")
+                )
                 solar = preset["solar"]
                 consumption = preset["consumption"]
                 config_overrides = payload.get("config_overrides") or {}
@@ -209,6 +262,7 @@ class OIGCloudPlannerSimulateView(HomeAssistantView):
                             status=400,
                         )
                 prices = payload["prices"]
+                export_prices = payload.get("export_prices")
                 solar = payload["solar"]
                 consumption = payload["consumption"]
                 if "soc_start" not in payload:
@@ -219,32 +273,12 @@ class OIGCloudPlannerSimulateView(HomeAssistantView):
                 soc_start_kwh = float(payload["soc_start"])
                 config_overrides = payload.get("config_overrides") or {}
 
-            if not (
-                isinstance(prices, list)
-                and isinstance(solar, list)
-                and isinstance(consumption, list)
-            ):
-                return web.json_response(
-                    {"error": "prices/solar/consumption must be arrays"}, status=400
-                )
+            series = _SimSeries(prices, solar, consumption, export_prices)
+            error = _series_error(series)
+            if error is not None:
+                return web.json_response({"error": error}, status=400)
 
-            n = len(prices)
-            if n == 0 or n != len(solar) or n != len(consumption):
-                return web.json_response(
-                    {"error": "prices/solar/consumption must be equal-length, non-empty"},
-                    status=400,
-                )
-            if n > MAX_SIMULATE_INTERVALS:
-                return web.json_response(
-                    {
-                        "error": f"Series too long ({n} > {MAX_SIMULATE_INTERVALS} intervals)"
-                    },
-                    status=400,
-                )
-
-            inputs = _build_planner_inputs(
-                prices, solar, consumption, soc_start_kwh, config_overrides, defaults
-            )
+            inputs = _build_planner_inputs(series, soc_start_kwh, config_overrides, defaults)
             response_body = _planner_result_to_response(inputs, preset_id)
             return web.json_response(response_body)
 

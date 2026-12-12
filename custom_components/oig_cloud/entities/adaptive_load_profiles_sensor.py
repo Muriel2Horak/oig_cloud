@@ -15,6 +15,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.util import dt as dt_util
 
+from ..battery_forecast.data.house_load import (
+    backup_ev_power_entity,
+    kw_per_unit,
+    subtract_hourly,
+)
+
 _LOGGER = logging.getLogger(__name__)
 
 # 72h Consumption Profiling Constants
@@ -940,7 +946,36 @@ class OigCloudAdaptiveLoadProfilesSensor(SensorEntity):
             self._last_profile_reason = "no_hourly_stats"
             _LOGGER.debug("No hourly statistics data for %s", sensor_entity_id)
             return None
-        return hourly_series
+        return await self._without_backup_car(hourly_series, start_time, end_time)
+
+    async def _without_backup_car(
+        self,
+        hourly_series: List[Tuple[datetime, float]],
+        start_time: datetime,
+        end_time: datetime,
+    ) -> List[Tuple[datetime, float]]:
+        """Backup load history less a car charging on the backup output."""
+        ev_entity = backup_ev_power_entity(getattr(self._config_entry, "options", None))
+        if not ev_entity:
+            return hourly_series
+        ev_series = await self._load_power_kwh_series(ev_entity, start_time, end_time)
+        return subtract_hourly(hourly_series, ev_series)
+
+    async def _load_power_kwh_series(
+        self, sensor_entity_id: str, start_time: datetime, end_time: datetime
+    ) -> List[Tuple[datetime, float]]:
+        """Hourly energy (kWh) of a power sensor in kW or W, from its hourly mean."""
+        unit = None
+        if self._hass:
+            state = self._hass.states.get(sensor_entity_id)
+            if state:
+                unit = state.attributes.get("unit_of_measurement")
+        # _load_hourly_series reads a mean as W; this sensor may report kW.
+        watts_to_unit = 1000.0 * kw_per_unit(unit)
+        series = await self._load_hourly_series(
+            sensor_entity_id, start_time, end_time, value_field="mean"
+        )
+        return [(when, value * watts_to_unit) for when, value in series]
 
     def _prepare_profile_candidates(
         self,

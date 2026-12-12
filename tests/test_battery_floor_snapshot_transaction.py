@@ -9,8 +9,8 @@ persisted.
 
 The fix is one immutable snapshot captured before any awaited planner input
 collection, threaded through readiness and planning, with an identity check
-(entity ID, raw state, ``last_updated``) immediately before the first result
-side effect. A mismatch discards the entire result and leaves the bucket
+(entity ID, raw state, source class) immediately before the first result
+side effect. A re-report of the same value is not a change. A mismatch discards the entire result and leaves the bucket
 open for the next tick; a stable identity commits exactly as before.
 """
 
@@ -60,7 +60,7 @@ class _PlannerSensor:
         self._last_precompute_at = None
         self._side_effects_enabled = False
         self._box_id = BOX_ID
-        self._config_entry = SimpleNamespace(options=dict(options or {}))
+        self._config_entry = SimpleNamespace(options=dict(options or {}), data={})
         self.hass = hass
         self._hass = hass
         self.coordinator = SimpleNamespace(battery_forecast_data=None)
@@ -150,6 +150,7 @@ class _Spy:
 
 class _PlanResult:
     modes = ["HOME1"]
+    states = []
     decisions: list = []
     infeasible = False
     infeasible_reason = None
@@ -211,7 +212,7 @@ def planner_env(monkeypatch):
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [{"battery_capacity_kwh": 4.0}],
     )
     monkeypatch.setattr(
@@ -340,6 +341,8 @@ async def test_floor_identity_change_before_commit_discards_plan(
     assert sensor._plan_lock_modes == pre_run_lock_modes
     assert sensor._charging_metrics == pre_run_charging_metrics
     assert "planner_decision_trace" not in sensor._charging_metrics
+    # The next 15-minute tick is too late: the discarded run retries shortly.
+    assert sensor._retry_delay == pytest.approx(10.0)
 
     # A later, stable run is not blinded by the rollback: it must compute and
     # commit its own fresh lock/trace exactly once.
@@ -432,6 +435,35 @@ async def test_stable_floor_snapshot_commits_once(hass, planner_env):
 # ---------------------------------------------------------------------------
 
 
+async def test_same_floor_re_reported_during_the_run_still_commits(
+    hass, planner_env, monkeypatch
+):
+    """29. 11. 2026: the proxy re-published bat_min=20 every 2-3 minutes with an
+    unchanged value. At 21:15:32 one landed inside the 21:15:30 run, the run was
+    discarded as "floor changed", no plan was published and the auto switch
+    never ran, so the box stayed in Home 1 against a Home UPS plan. Only a
+    different value is a floor change; a fresh ``last_updated`` is not."""
+    sensor = _PlannerSensor(hass, _local_only())
+    _set_floor(hass, "20")
+    await hass.async_block_till_done()
+    captured = hass.states.get(BAT_MIN_ENTITY_ID).last_updated
+
+    def re_report_after_plan(*_args, **_kwargs):
+        hass.states.async_set(BAT_MIN_ENTITY_ID, "20", force_update=True)
+        assert hass.states.get(BAT_MIN_ENTITY_ID).last_updated != captured
+        return _PlanResult()
+
+    monkeypatch.setattr(
+        forecast_update_module, "plan_battery_schedule", re_report_after_plan
+    )
+
+    await forecast_update_module.async_update(sensor)
+
+    assert planner_env.spies["_apply_planner_results"].calls == 1
+    assert planner_env.spies["_dispatch_forecast_updated"].calls == 1
+    assert sensor._last_forecast_bucket is not None
+
+
 async def test_capture_box_floor_snapshot_tolerates_config_entry_without_options(
     hass,
 ):
@@ -440,7 +472,7 @@ async def test_capture_box_floor_snapshot_tolerates_config_entry_without_options
     must not raise out of floor classification -- only ``local_mode``
     depends on it, and that is best-effort, not load-bearing."""
     sensor = _PlannerSensor(hass, _local_only())
-    sensor._config_entry = SimpleNamespace()  # no .options
+    sensor._config_entry = SimpleNamespace(data={})  # no .options
     _set_floor(hass, "15")
     await hass.async_block_till_done()
 
@@ -450,6 +482,60 @@ async def test_capture_box_floor_snapshot_tolerates_config_entry_without_options
     assert snapshot.reason_class == forecast_update_module.BAT_MIN_OK
 
 
+async def test_active_hold_snapshot_uses_the_configured_floor(hass):
+    sensor = _PlannerSensor(hass, _local_only())
+    sensor._config_entry.data["_oig_battery_hold"] = {
+        "user_floor_pct": 21,
+        "active_target_pct": 38,
+    }
+    _set_floor(hass, "38")
+    await hass.async_block_till_done()
+    # The executor runs (it holds 38 %); the snapshot never creates one itself.
+    from custom_components.oig_cloud.battery_forecast.planning.battery_hold import (
+        controller_for_sensor,
+    )
+
+    controller_for_sensor(sensor)
+
+    snapshot = forecast_update_module._capture_box_floor_snapshot(sensor)
+
+    assert snapshot.raw_state == "38"
+    assert snapshot.percent == 20.0
+    assert snapshot.floor_managed is True
+
+
+async def test_a_bat_min_left_on_the_box_is_not_the_planning_floor(hass):
+    """6. 12. 2026: a HOLD write a restart cut short left 89 % on the box."""
+    sensor = _PlannerSensor(hass, _local_only())
+    sensor._config_entry.options["battery_hold_planning"] = True
+    _set_floor(hass, "89")
+    await hass.async_block_till_done()
+    from custom_components.oig_cloud.battery_forecast.planning.battery_hold import (
+        controller_for_sensor,
+    )
+
+    controller_for_sensor(sensor)
+    snapshot = forecast_update_module._capture_box_floor_snapshot(sensor)
+
+    assert snapshot.percent == 20.0
+    # The executor then writes the floor; that must not discard the plan.
+    _set_floor(hass, "20")
+    await hass.async_block_till_done()
+    assert forecast_update_module._box_floor_snapshot_is_current(sensor, snapshot)
+
+
+async def test_snapshot_creates_no_executor_with_actions_off(hass):
+    """With both options off the floor snapshot leaves the HOLD executor alone."""
+    sensor = _PlannerSensor(hass, _local_only())
+    _set_floor(hass, "20")
+    await hass.async_block_till_done()
+
+    snapshot = forecast_update_module._capture_box_floor_snapshot(sensor)
+
+    assert snapshot.percent == 20
+    assert getattr(sensor, "_battery_hold_controller", None) is None
+
+
 async def test_stable_run_with_config_entry_without_options_still_commits(
     hass, planner_env
 ):
@@ -457,7 +543,7 @@ async def test_stable_run_with_config_entry_without_options_still_commits(
     must reach a normal commit, not abort silently into the outer
     except-and-log handler."""
     sensor = _PlannerSensor(hass, _local_only())
-    sensor._config_entry = SimpleNamespace()  # no .options
+    sensor._config_entry = SimpleNamespace(data={})  # no .options
     _set_floor(hass, "15")
     await hass.async_block_till_done()
 
