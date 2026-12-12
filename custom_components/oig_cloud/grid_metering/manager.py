@@ -250,13 +250,17 @@ class GridMeteringManager:
 
     @callback
     def record_cost(self, when: datetime, delta: CostDelta) -> None:
-        """Book one integration step of the OIG grid cost sensors."""
+        """Book one integration step of the OIG grid cost sensors.
+
+        Not saved here: steps come every few seconds and the store's delayed
+        save would keep postponing the write. The hourly refresh and the unload
+        save the ledger.
+        """
         if not self._loaded:
             if len(self._pending) < _MAX_PENDING_STEPS:
                 self._pending.append((when, delta))
             return
         self.ledger.record(when, delta)
-        self._schedule_save()
 
     def _schedule_save(self) -> None:
         self._store.async_delay_save(self.ledger.to_dict, SAVE_DELAY_SECONDS)
