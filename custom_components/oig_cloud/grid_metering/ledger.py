@@ -194,7 +194,7 @@ class HourCost:
     @classmethod
     def from_list(cls, values: List[Any]) -> "HourCost":
         names = [f.name for f in fields(cls)]
-        data = {
+        data: Dict[str, Any] = {
             name: list(value) if isinstance(value, list) else value
             for name, value in zip(names, values)
         }
