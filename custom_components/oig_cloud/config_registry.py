@@ -596,6 +596,16 @@ _register(
     Field("vat_rate", "pricing", float, default=21.0, min=0.0, max=100.0),
 )
 
+# Distributor meter readings (grid_metering): a recorder statistic or energy
+# entity, e.g. `cez_pnd:<EAN>_consumption` from the ČEZ Distribuce PND
+# integration. Empty = OIG data only. Reload: they add or remove sensors.
+_register(
+    Field("grid_meter_import_statistic", "pricing", str, default="", optional=True,
+          reload_on_change=True),
+    Field("grid_meter_export_statistic", "pricing", str, default="", optional=True,
+          reload_on_change=True),
+)
+
 
 # --- section: basic ---------------------------------------------------------
 # OQ-6 resolution (PLAN2-RESOLUTIONS.md): enum is 3-value, including legacy
