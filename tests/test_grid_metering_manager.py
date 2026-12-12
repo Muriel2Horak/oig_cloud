@@ -321,7 +321,7 @@ async def test_start_schedules_refreshes_and_stop_saves(prague):
     store = FakeStore()
     manager = GridMeteringManager(prague, BOX, {IMPORT: PND_IMPORT}, store=store, fetch=FakeRecorder())
     await manager.async_start()
-    assert len(manager._unsubs) == 2
+    assert len(manager._unsubs) == 3  # hourly, after start, cez_pnd event
     _book_oig_costs(manager, DEC_11, kwh=1.0, price=3.0)
 
     await manager.async_stop()
