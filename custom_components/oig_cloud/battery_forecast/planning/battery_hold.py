@@ -228,7 +228,8 @@ class BatteryHoldController:
         self._set("cooldown_until", (_now() + timedelta(minutes=minutes)).isoformat())
         schedule = getattr(self.sensor, "_schedule_forecast_retry", None)
         if callable(schedule):
-            schedule(1.0)
+            # getattr(..., None) narrowed by callable(); pylint cannot follow the guard.
+            schedule(1.0)  # pylint: disable=not-callable
         _LOGGER.warning("HOLD disabled for cooldown after %s; planner replan requested", reason)
         return False
 
