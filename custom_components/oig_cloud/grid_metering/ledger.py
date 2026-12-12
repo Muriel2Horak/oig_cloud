@@ -114,7 +114,7 @@ class HourCost:
     @classmethod
     def from_list(cls, values: List[Any]) -> "HourCost":
         names = [f.name for f in fields(cls)]
-        return cls(**{name: value for name, value in zip(names, values)})
+        return cls(**dict(zip(names, values)))
 
 
 @dataclass(frozen=True)
@@ -179,12 +179,12 @@ class GridCostLedger:
         old = [hour for hour in self._hours if hour < before]
         for hour in old:
             record = self._hours.pop(hour)
-            day = self._day_corrections.setdefault(local_date(hour, tz), [0.0, 0.0])
+            totals = self._day_corrections.setdefault(local_date(hour, tz), [0.0, 0.0])
             for index, flow in enumerate(FLOWS):
-                day[index] += record.correction(flow) or 0.0
+                totals[index] += record.correction(flow) or 0.0
         oldest = (before - DAY_CORRECTION_RETENTION).astimezone(tz).date()
-        for day in [d for d in self._day_corrections if d < oldest]:
-            del self._day_corrections[day]
+        for expired in [d for d in self._day_corrections if d < oldest]:
+            del self._day_corrections[expired]
         return len(old)
 
     def to_dict(self) -> Dict[str, Any]:

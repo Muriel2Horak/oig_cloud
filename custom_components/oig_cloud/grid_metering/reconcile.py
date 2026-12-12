@@ -194,4 +194,3 @@ def build_flow_report(
         last_distributor_hour=max(distributor) if distributor else None,
         last_oig_hour=max(oig) if oig else None,
     )
-
