@@ -283,7 +283,8 @@ class GridMeteringManager:
         return _remove
 
     def _notify(self) -> None:
-        for listener in list(self._listeners):
+        # A copy: a listener may remove itself while being called.
+        for listener in self._listeners[:]:
             try:
                 listener()
             except Exception as err:

@@ -88,7 +88,8 @@ def test_complete_days_require_every_local_hour_including_dst_days():
     # 25 Oct 2026 has 25 hours in Prague (DST ends), 29 Mar 2026 has 23.
     autumn = _day_hours(date(2026, 10, 25), 1.0)
     spring = _day_hours(date(2026, 3, 29), 1.0)
-    assert len(autumn) == 25 and len(spring) == 23
+    assert len(autumn) == 25
+    assert len(spring) == 23
     partial = dict(list(_day_hours(date(2026, 10, 26), 1.0).items())[:20])
 
     days = complete_days({**autumn, **spring, **partial}, date(2026, 12, 1), PRAGUE, 10)
