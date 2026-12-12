@@ -121,6 +121,7 @@ class OigCloudSensorRuntimeMixin(_EntityBase):
             "solar_forecast",
             "pricing",
             "grid_cost_computed",
+            "grid_metering",
         ]:
             return DeviceInfo(
                 identifiers={(DOMAIN, f"{self._box_id}_analytics")},

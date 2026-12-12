@@ -12,6 +12,11 @@ from ..ai.key_store import AiKeyStore
 from ..boiler.const import BATTERY_CYCLE_COST_CZK_PER_KWH
 from ..config_merge import merge_entry_options
 from ..config_registry import FIELD_REGISTRY, fields_for_section
+from .grid_meter import (
+    grid_meter_source_fields,
+    grid_meter_source_options,
+    validate_grid_meter_sources,
+)
 from .modules_validation import missing_dashboard_requirements, validate_modules_selection
 from .solar_key_store import (
     INITIAL_CREDENTIALS_TOKEN_FIELD,
@@ -327,7 +332,7 @@ class WizardMixin:
 
     @staticmethod
     def _map_distribution_fees(wizard_data: Dict[str, Any]) -> Dict[str, Any]:
-        backend_data: Dict[str, Any] = {}
+        backend_data: Dict[str, Any] = grid_meter_source_options(wizard_data)
         tariff_count = wizard_data.get("tariff_count", "single")
         backend_data["dual_tariff_enabled"] = tariff_count == "dual"
         backend_data["distribution_fee_vt_kwh"] = wizard_data.get(
@@ -2284,6 +2289,7 @@ Kliknutím na "Odeslat" spustíte průvodce.
         if vat < 0 or vat > 30:
             errors["vat_rate"] = "invalid_vat"
 
+        errors.update(validate_grid_meter_sources(user_input))
         return errors
 
     def _validate_dual_tariff_distribution(
@@ -2395,6 +2401,7 @@ Kliknutím na "Odeslat" spustíte průvodce.
                 vol.Optional(
                     "vat_rate", default=defaults.get("vat_rate", 21.0)
                 ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=30.0)),
+                **grid_meter_source_fields(defaults),
                 vol.Optional("go_back", default=False): bool,
             }
         )

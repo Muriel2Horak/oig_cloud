@@ -11,6 +11,13 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from ..core.box_mode_composite import canonical_extended_state, parse_app_value
+from ..grid_metering.ledger import EXPORT, IMPORT, CostDelta
+from ..grid_metering.manager import (
+    PERIOD_MONTH,
+    PERIOD_TODAY,
+    PERIOD_YEAR,
+    find_manager as find_grid_metering,
+)
 from ..sensor_types import SENSOR_TYPES
 from .base_sensor import OigCloudSensor
 
@@ -33,6 +40,15 @@ _energy_restore_tasks: Dict[str, asyncio.Task[None]] = {}
 # Ensures cost integration continues even when batt_batt_comp_p is unavailable.
 _grid_cost_last_update_cache: Dict[str, datetime] = {}
 PROXY_LAST_DATA_ENTITY_ID = "sensor.oig_local_oig_proxy_proxy_status_last_data"
+# Total grid cost sensors the distributor's readings re-price: (flow, period).
+_GRID_COST_TOTAL_FLOWS: Dict[str, tuple[str, str]] = {
+    "computed_grid_import_cost_today": (IMPORT, PERIOD_TODAY),
+    "computed_grid_import_cost_month": (IMPORT, PERIOD_MONTH),
+    "computed_grid_import_cost_year": (IMPORT, PERIOD_YEAR),
+    "computed_grid_export_earnings_today": (EXPORT, PERIOD_TODAY),
+    "computed_grid_export_earnings_month": (EXPORT, PERIOD_MONTH),
+    "computed_grid_export_earnings_year": (EXPORT, PERIOD_YEAR),
+}
 
 _LANGS: Dict[str, Dict[str, str]] = {
     "on": {"en": "On", "cs": "Zapnuto"},
@@ -486,7 +502,7 @@ class OigCloudComputedSensor(_ComputedBase):
 
     # ── Grid cost / earnings accumulation ────────────────────────────────────
 
-    def _apply_grid_cost_delta(self, delta_seconds: float) -> None:
+    def _apply_grid_cost_delta(self, delta_seconds: float) -> Optional[CostDelta]:
         """Integrate per-phase grid power into CZK cost/earnings accumulators.
 
         Sign convention for actual_aci_w{r,s,t}:
@@ -498,11 +514,13 @@ class OigCloudComputedSensor(_ComputedBase):
         coordinator cycle uses the current 15-minute slot price.  The prices
         already include all components (distribution, VAT, etc.) — no extra
         math required.
+
+        Returns the step summed over all phases, for the grid metering ledger.
         """
         buy_price = self._get_oig_number("spot_price_current_15min")
         sell_price = self._get_oig_number("export_price_current_15min")
         if buy_price is None or sell_price is None:
-            return  # pricing module not ready or disabled
+            return None  # pricing module not ready or disabled
 
         phase_keys = (
             ("actual_aci_wr", "l1"),
@@ -510,6 +528,7 @@ class OigCloudComputedSensor(_ComputedBase):
             ("actual_aci_wt", "l3"),
         )
         dt_h = delta_seconds / 3600.0  # Δt in hours
+        totals = {"import_kwh": 0.0, "import_cost": 0.0, "export_kwh": 0.0, "export_revenue": 0.0}
 
         for oig_key, phase in phase_keys:
             power_w = self._get_oig_number(oig_key)
@@ -520,15 +539,54 @@ class OigCloudComputedSensor(_ComputedBase):
             if power_w > 0:
                 # Import — positive energy → cost in CZK
                 cost = energy_kwh * float(buy_price)
+                totals["import_kwh"] += energy_kwh
+                totals["import_cost"] += cost
                 for period in ("today", "month", "year"):
                     k = f"grid_import_cost_{phase}_{period}"
                     self._energy[k] = self._energy.get(k, 0.0) + cost
             elif power_w < 0:
                 # Export — negative energy → earnings in CZK (stored positive)
                 earn = abs(energy_kwh) * float(sell_price)
+                totals["export_kwh"] += abs(energy_kwh)
+                totals["export_revenue"] += earn
                 for period in ("today", "month", "year"):
                     k = f"grid_export_earn_{phase}_{period}"
                     self._energy[k] = self._energy.get(k, 0.0) + earn
+
+        return CostDelta(
+            buy_price=float(buy_price),
+            sell_price=float(sell_price),
+            hours=dt_h,
+            **totals,
+        )
+
+    def _record_grid_metering(self, now: datetime, delta: Optional[CostDelta]) -> None:
+        """Book the integration step per hour when distributor readings are configured."""
+        manager = find_grid_metering(getattr(self, "coordinator", None))
+        if manager is None or delta is None:
+            return
+        manager.record_cost(now, delta)
+
+    def _with_grid_metering_correction(self, total: Optional[float]) -> Optional[float]:
+        """Re-price the hours the distributor has measured (total sensors only).
+
+        Without a distributor source the OIG total is returned unchanged.
+        """
+        target = _GRID_COST_TOTAL_FLOWS.get(self._sensor_type)
+        manager = find_grid_metering(getattr(self, "coordinator", None))
+        if total is None or target is None or manager is None:
+            return total
+        correction = manager.cost_correction(*target)
+        if correction is None:
+            return total
+        self._attr_extra_state_attributes.update(
+            {
+                "oig_value": total,
+                "distributor_correction": correction.amount,
+                "distributor_hours": correction.hours,
+            }
+        )
+        return round(total + correction.amount, 4)
 
     def _integrate_grid_cost(
         self, now: datetime, fallback_last: Optional[datetime] = None
@@ -546,7 +604,7 @@ class OigCloudComputedSensor(_ComputedBase):
         if last is not None:
             elapsed = (now - last).total_seconds()
             if elapsed > 0:
-                self._apply_grid_cost_delta(elapsed)
+                self._record_grid_metering(now, self._apply_grid_cost_delta(elapsed))
         _grid_cost_last_update_cache[self._box_id] = now
 
     def _get_grid_cost_total_value(self) -> Optional[float]:
@@ -1072,8 +1130,8 @@ class OigCloudComputedSensor(_ComputedBase):
             if energy_key is not None:
                 return round(self._energy.get(energy_key, 0.0), 4)
 
-            # Total (L1+L2+L3 sum) for aggregate sensors
-            return self._get_grid_cost_total_value()
+            # Total (L1+L2+L3 sum) for aggregate sensors, distributor-corrected
+            return self._with_grid_metering_correction(self._get_grid_cost_total_value())
 
         except Exception as err:
             _LOGGER.error("Error reading grid cost: %s", err, exc_info=True)

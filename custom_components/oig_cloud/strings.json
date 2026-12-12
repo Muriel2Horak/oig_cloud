@@ -226,6 +226,8 @@
           "tariff_nt_start_weekend": "NT začátek víkend (hodina1,hodina2)",
           "tariff_weekend_same_as_weekday": "Víkend stejné jako pracovní dny",
           "vat_rate": "DPH (%)",
+          "grid_meter_import_statistic": "Grid import from the distributor's meter (statistic or entity)",
+          "grid_meter_export_statistic": "Grid export from the distributor's meter (statistic or entity)",
           "go_back": "⬅️ Chci se vrátit zpět (zaškrtnout + kliknout Odeslat)"
         },
         "data_description": {
@@ -240,6 +242,8 @@
           "tariff_nt_start_weekend": "Začátek NT o víkendu. Formát: hodina1,hodina2 (např. '0' = NT celý den)",
           "tariff_weekend_same_as_weekday": "Použít stejné časy VT/NT i o víkendu",
           "vat_rate": "Sazba DPH v procentech. Standardně 21%",
+          "grid_meter_import_statistic": "Optional. Statistic ID of the metered import, e.g. cez_pnd:<EAN>_consumption from the ČEZ Distribuce PND integration, or an energy entity with statistics. Hours the distributor has measured (usually the next day) replace the OIG data and costs are recalculated. Empty = OIG data only.",
+          "grid_meter_export_statistic": "Optional. Statistic ID of the metered export, e.g. cez_pnd:<EAN>_production. Empty = OIG data only.",
           "go_back": "Zaškrtněte toto políčko a stiskněte tlačítko 'Odeslat' - vrátíte se o krok zpět"
         }
       },
@@ -346,7 +350,8 @@
       "overlapping_tariffs": "⚠️ VT a NT tarify se překrývají. Každá hodina může být pouze VT nebo NT.",
       "tariff_gaps": "⚠️ Tarify nepokrývají celý den (0-23 hodin). Zkontrolujte začátky VT a NT.",
       "endpoint_must_start_with_slash": "⚠️ Endpoint musí začínat lomítkem (/)",
-      "invalid_port": "⚠️ Neplatný port (1-65535)"
+      "invalid_port": "⚠️ Neplatný port (1-65535)",
+      "invalid_statistic_id": "Invalid ID: enter a statistic as domain:name (e.g. cez_pnd:859182400000000000_consumption) or an entity such as sensor.name."
     },
     "abort": {
       "already_configured": "Integrace OIG Cloud je již nakonfigurována",
@@ -539,6 +544,8 @@
           "tariff_nt_start_weekend": "NT začátek víkend (hodina1,hodina2)",
           "tariff_weekend_same_as_weekday": "Víkend stejné jako pracovní dny",
           "vat_rate": "DPH (%)",
+          "grid_meter_import_statistic": "Grid import from the distributor's meter (statistic or entity)",
+          "grid_meter_export_statistic": "Grid export from the distributor's meter (statistic or entity)",
           "go_back": "⬅️ Chci se vrátit zpět (zaškrtnout + kliknout Odeslat)"
         },
         "data_description": {
@@ -553,6 +560,8 @@
           "tariff_nt_start_weekend": "Začátek NT o víkendu. Formát: hodina1,hodina2 (např. '0' = NT celý den)",
           "tariff_weekend_same_as_weekday": "Použít stejné časy VT/NT i o víkendu",
           "vat_rate": "Sazba DPH v procentech. Standardně 21%",
+          "grid_meter_import_statistic": "Optional. Statistic ID of the metered import, e.g. cez_pnd:<EAN>_consumption from the ČEZ Distribuce PND integration, or an energy entity with statistics. Hours the distributor has measured (usually the next day) replace the OIG data and costs are recalculated. Empty = OIG data only.",
+          "grid_meter_export_statistic": "Optional. Statistic ID of the metered export, e.g. cez_pnd:<EAN>_production. Empty = OIG data only.",
           "go_back": "Zaškrtněte toto políčko a stiskněte tlačítko 'Odeslat' - vrátíte se o krok zpět"
         }
       },
@@ -645,7 +654,8 @@
       "invalid_auth": "Neplatné přihlašovací údaje",
       "cannot_connect": "Nepodařilo se připojit k OIG Cloud API",
       "live_data_not_enabled": "V OIG Cloud aplikaci nejsou zapnutá 'Živá data'. Zapněte je v nastavení aplikace!",
-      "unknown": "Neočekávaná chyba"
+      "unknown": "Neočekávaná chyba",
+      "invalid_statistic_id": "Invalid ID: enter a statistic as domain:name (e.g. cez_pnd:859182400000000000_consumption) or an entity such as sensor.name."
     }
   },
   "entity": {
