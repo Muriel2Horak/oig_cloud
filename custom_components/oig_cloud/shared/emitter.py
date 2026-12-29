@@ -90,7 +90,6 @@ async def async_setup_entry_telemetry(hass: Any, entry: Any) -> dict[str, Any]:
     """Create and store per-entry telemetry routing state."""
     entry_data = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
     emitter = SharedTelemetryEmitter(entry=entry)
-    opted_out = is_telemetry_opted_out(entry)
     telemetry_state: dict[str, Any] = {
         "emitter": emitter,
         "mqtt_publisher": None,
@@ -98,16 +97,9 @@ async def async_setup_entry_telemetry(hass: Any, entry: Any) -> dict[str, Any]:
     }
     entry_data["telemetry"] = telemetry_state
     # The choice this setup honoured; a later change of it reloads the entry.
-    entry_data["telemetry_opted_out"] = opted_out
+    entry_data["telemetry_opted_out"] = is_telemetry_opted_out(entry)
 
-    if opted_out:
-        _LOGGER.debug(
-            "Cloud telemetry switched off for entry %s; not connecting",
-            getattr(entry, "entry_id", "unknown"),
-        )
-        return telemetry_state
-
-    mqtt_publisher = await _start_mqtt_publisher(entry)
+    mqtt_publisher = await _start_mqtt_publisher_unless_opted_out(entry)
     if mqtt_publisher is not None:
         mqtt_sink = MqttTelemetrySink(mqtt_publisher)
         emitter.bind_mqtt_sink(mqtt_sink)
@@ -127,6 +119,19 @@ async def async_shutdown_entry_telemetry(hass: Any, entry: Any) -> None:
     mqtt_publisher = telemetry_state.get("mqtt_publisher")
     if mqtt_publisher is not None and hasattr(mqtt_publisher, "async_shutdown"):
         await mqtt_publisher.async_shutdown()
+
+
+async def _start_mqtt_publisher_unless_opted_out(
+    entry: Any,
+) -> CloudMqttPublisher | None:
+    """Start the publisher, unless the household switched telemetry off."""
+    if is_telemetry_opted_out(entry):
+        _LOGGER.debug(
+            "Cloud telemetry switched off for entry %s; not connecting",
+            getattr(entry, "entry_id", "unknown"),
+        )
+        return None
+    return await _start_mqtt_publisher(entry)
 
 
 async def _start_mqtt_publisher(entry: Any) -> CloudMqttPublisher | None:

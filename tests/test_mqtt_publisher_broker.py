@@ -138,9 +138,10 @@ async def test_publisher_returns_by_itself_after_the_broker_was_down(
         port=broker.port,
         topic_prefix=TOPIC,
         client_factory=_client_factory(callback_api),
-        reconnect_min_delay=0.2,
-        reconnect_max_delay=1.0,
     )
+    # Short pauses so that the test does not wait minutes.
+    publisher._reconnect_min_delay = 0.2
+    publisher._reconnect_max_delay = 1.0
     try:
         assert await publisher.async_start() is True
         await _until(lambda: publisher._connected.is_set(), 10, "first connection")

@@ -67,15 +67,16 @@ class _Client:
         self.pauses.append((min_delay, max_delay))
 
 
-async def _started(module, client: _Client, **kwargs: Any):
+async def _started(module, client: _Client, delays: tuple[float, float] | None = None):
     publisher = module.CloudMqttPublisher(
         entry_id="entry-1",
         host="127.0.0.1",
         port=1883,
         topic_prefix="oig/cloud-telemetry",
         client_factory=lambda: client,
-        **kwargs,
     )
+    if delays is not None:
+        publisher._reconnect_min_delay, publisher._reconnect_max_delay = delays
     assert await publisher.async_start() is True
     return publisher
 
@@ -170,9 +171,7 @@ async def test_state_changes_from_the_network_thread_reach_the_event_loop():
 async def test_reconnect_pause_grows_is_capped_and_is_not_the_same_for_everybody():
     module = _load_module()
     client = _Client()
-    publisher = await _started(
-        module, client, reconnect_min_delay=2.0, reconnect_max_delay=30.0
-    )
+    publisher = await _started(module, client, delays=(2.0, 30.0))
 
     for _ in range(8):
         client.on_connect_fail(client, None)
@@ -201,9 +200,7 @@ async def test_reconnect_pause_grows_is_capped_and_is_not_the_same_for_everybody
 async def test_refused_connection_lengthens_the_pause():
     module = _load_module()
     client = _Client()
-    publisher = await _started(
-        module, client, reconnect_min_delay=2.0, reconnect_max_delay=120.0
-    )
+    publisher = await _started(module, client)
     start = len(client.pauses)
 
     client.on_connect(client, None, {}, 5)

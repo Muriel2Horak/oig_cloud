@@ -49,8 +49,6 @@ class CloudMqttPublisher:
         publish_ready_timeout: float = _DEFAULT_PUBLISH_READY_TIMEOUT,
         overflow_warning_cooldown: float = _DEFAULT_OVERFLOW_WARNING_COOLDOWN,
         monotonic: Callable[[], float] | None = None,
-        reconnect_min_delay: float = _DEFAULT_RECONNECT_MIN_DELAY,
-        reconnect_max_delay: float = _DEFAULT_RECONNECT_MAX_DELAY,
     ) -> None:
         self._entry_id = entry_id
         self._host = host
@@ -63,8 +61,8 @@ class CloudMqttPublisher:
         self._publish_ready_timeout = publish_ready_timeout
         self._overflow_warning_cooldown = overflow_warning_cooldown
         self._monotonic = monotonic or time.monotonic
-        self._reconnect_min_delay = reconnect_min_delay
-        self._reconnect_max_delay = max(reconnect_max_delay, reconnect_min_delay)
+        self._reconnect_min_delay = _DEFAULT_RECONNECT_MIN_DELAY
+        self._reconnect_max_delay = _DEFAULT_RECONNECT_MAX_DELAY
         self._reconnect_failures = 0
         self._loop: asyncio.AbstractEventLoop | None = None
 
