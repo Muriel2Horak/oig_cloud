@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.12] - 2026-12-29
+
+### Fixed
+- **The telemetry connection did not come back after an interruption.** Since 2.4.1 the
+  MQTT library called the disconnect callback with one argument more than it accepted. The
+  error ended the library's network thread, so nothing tried to connect again, and the
+  integration still reported the connection as open. Only a restart of Home Assistant or of
+  the integration brought it back. The callback now accepts what the library passes in both of
+  its callback interfaces, "connected" is true only after the broker accepted the connection and
+  false as soon as it is lost, and the integration reconnects by itself. The pause between
+  attempts doubles up to two minutes and is randomised, so that many installations do not
+  return in the same second. Stopping the integration no longer waits for the network thread
+  on the Home Assistant event loop.
+- **The choice to turn telemetry off is honoured again.** With `no_telemetry` set in the
+  options (see docs/user/CONFIGURATION.md) the integration does not connect to the telemetry
+  broker and sends nothing. Changing the choice reloads the integration, so a restart of Home
+  Assistant is not needed. Nothing else is sent, and still without a name or password.
+
 ## [2.4.11] - 2026-11-05
 
 ### Fixed

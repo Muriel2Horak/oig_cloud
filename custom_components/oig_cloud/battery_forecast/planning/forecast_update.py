@@ -28,7 +28,7 @@ from ...shared.cloud_contract import (
     resolve_telemetry_device_id,
 )
 from ...shared.integration_version import async_load_integration_version
-from ...shared.logging import resolve_no_telemetry
+from ...shared.logging import is_telemetry_opted_out
 from ..data.adaptive_consumption import AdaptiveConsumptionHelper
 from ..data.input import get_load_avg_for_timestamp, get_solar_for_timestamp
 from ..economic_planner import (
@@ -224,7 +224,7 @@ async def _emit_planner_summary_event(
     entry = getattr(sensor, "_config_entry", None)
     if entry is None:
         return
-    if resolve_no_telemetry(entry):
+    if is_telemetry_opted_out(entry):
         return
 
     run_id = _build_planner_run_id(sensor, bucket_start)

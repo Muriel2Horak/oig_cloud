@@ -14,6 +14,7 @@ from ..const import (
     TELEMETRY_MQTT_PREFIX,
 )
 from .cloud_contract import Transport, build_sink_payload, validate_producer_event
+from .logging import is_telemetry_opted_out
 from .mqtt_publisher import CloudMqttPublisher
 
 
@@ -95,8 +96,10 @@ async def async_setup_entry_telemetry(hass: Any, entry: Any) -> dict[str, Any]:
         "mqtt_sink": None,
     }
     entry_data["telemetry"] = telemetry_state
+    # The choice this setup honoured; a later change of it reloads the entry.
+    entry_data["telemetry_opted_out"] = is_telemetry_opted_out(entry)
 
-    mqtt_publisher = await _start_mqtt_publisher(entry)
+    mqtt_publisher = await _start_mqtt_publisher_unless_opted_out(entry)
     if mqtt_publisher is not None:
         mqtt_sink = MqttTelemetrySink(mqtt_publisher)
         emitter.bind_mqtt_sink(mqtt_sink)
@@ -116,6 +119,19 @@ async def async_shutdown_entry_telemetry(hass: Any, entry: Any) -> None:
     mqtt_publisher = telemetry_state.get("mqtt_publisher")
     if mqtt_publisher is not None and hasattr(mqtt_publisher, "async_shutdown"):
         await mqtt_publisher.async_shutdown()
+
+
+async def _start_mqtt_publisher_unless_opted_out(
+    entry: Any,
+) -> CloudMqttPublisher | None:
+    """Start the publisher, unless the household switched telemetry off."""
+    if is_telemetry_opted_out(entry):
+        _LOGGER.debug(
+            "Cloud telemetry switched off for entry %s; not connecting",
+            getattr(entry, "entry_id", "unknown"),
+        )
+        return None
+    return await _start_mqtt_publisher(entry)
 
 
 async def _start_mqtt_publisher(entry: Any) -> CloudMqttPublisher | None:

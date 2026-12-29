@@ -797,6 +797,38 @@ async def test_async_update_options_needs_reload(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("was_opted_out", "options", "reloads"),
+    [
+        (False, {"enable_dashboard": False, "no_telemetry": True}, ["entry1"]),
+        (True, {"enable_dashboard": False}, ["entry1"]),
+        (False, {"enable_dashboard": False}, []),
+        (True, {"enable_dashboard": False, "no_telemetry": True}, []),
+    ],
+)
+async def test_async_update_options_reloads_when_the_telemetry_choice_changes(
+    monkeypatch, was_opted_out, options, reloads
+):
+    hass = DummyHass()
+    entry = SimpleNamespace(entry_id="entry1", options=options, data={})
+    hass.data[DOMAIN][entry.entry_id] = {
+        "config": {},
+        "telemetry_opted_out": was_opted_out,
+    }
+    hass.async_create_task = lambda coro: asyncio.create_task(coro)
+
+    async def fake_remove(_hass, _entry):
+        return None
+
+    monkeypatch.setattr(init_module, "_remove_frontend_panel", fake_remove)
+
+    await init_module.async_update_options(hass, entry)
+
+    await asyncio.sleep(0)
+    assert hass.config_entries.reloaded == reloads
+
+
+@pytest.mark.asyncio
 async def test_async_update_options_disable_dashboard_change(monkeypatch):
     class Options(dict):
         def get(self, key, default=None):

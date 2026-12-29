@@ -60,8 +60,11 @@ async def test_aggregate_daily_saves_and_cleans(monkeypatch):
     assert "2024-12-20" not in saved.get("detailed", {})
 
 
+@pytest.mark.freeze_time("2025-01-08 12:00:00")
 @pytest.mark.asyncio
 async def test_aggregate_weekly_success():
+    # Fixed clock: saving a week also deletes weekly plans older than 52 weeks
+    # counted from the current date, so the real clock made this test age out.
     sensor = DummySensor(
         {
             "daily": {
