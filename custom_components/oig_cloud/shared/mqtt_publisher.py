@@ -7,6 +7,7 @@ import contextlib
 import importlib
 import json
 import logging
+import random
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -19,6 +20,12 @@ _DEFAULT_QUEUE_MAXSIZE = 100
 _DEFAULT_PUBLISH_READY_TIMEOUT = 1.0
 _DEFAULT_OVERFLOW_WARNING_COOLDOWN = 300.0
 _EXACT_CLOUD_TOPIC_PREFIX = "oig/cloud-telemetry"
+# Reconnect pause: doubles with every failed attempt up to the maximum, and each
+# pause is shortened by a random 0-50 % so that many installations that lost the
+# same broker do not return in the same second.
+_DEFAULT_RECONNECT_MIN_DELAY = 2.0
+_DEFAULT_RECONNECT_MAX_DELAY = 120.0
+_RECONNECT_JITTER_FLOOR = 0.5
 
 
 @dataclass(slots=True)
@@ -42,6 +49,8 @@ class CloudMqttPublisher:
         publish_ready_timeout: float = _DEFAULT_PUBLISH_READY_TIMEOUT,
         overflow_warning_cooldown: float = _DEFAULT_OVERFLOW_WARNING_COOLDOWN,
         monotonic: Callable[[], float] | None = None,
+        reconnect_min_delay: float = _DEFAULT_RECONNECT_MIN_DELAY,
+        reconnect_max_delay: float = _DEFAULT_RECONNECT_MAX_DELAY,
     ) -> None:
         self._entry_id = entry_id
         self._host = host
@@ -54,6 +63,10 @@ class CloudMqttPublisher:
         self._publish_ready_timeout = publish_ready_timeout
         self._overflow_warning_cooldown = overflow_warning_cooldown
         self._monotonic = monotonic or time.monotonic
+        self._reconnect_min_delay = reconnect_min_delay
+        self._reconnect_max_delay = max(reconnect_max_delay, reconnect_min_delay)
+        self._reconnect_failures = 0
+        self._loop: asyncio.AbstractEventLoop | None = None
 
         self._client: Any | None = None
         self._mqtt_success_code_value = 0
@@ -95,8 +108,11 @@ class CloudMqttPublisher:
 
         try:
             client = await self._async_build_client()
+            self._loop = asyncio.get_running_loop()
             client.on_connect = self._handle_connect
             client.on_disconnect = self._handle_disconnect
+            client.on_connect_fail = self._handle_connect_fail
+            self._schedule_reconnect_pause(client)
             client.connect_async(self._host, self._port, _DEFAULT_KEEPALIVE)
             client.loop_start()
             self._client = client
@@ -166,6 +182,11 @@ class CloudMqttPublisher:
         if client is None:
             return
 
+        # loop_stop() joins the network thread, which may sit in a connect
+        # attempt or a reconnect pause; keep that wait off the event loop.
+        await asyncio.to_thread(self._stop_client, client)
+
+    def _stop_client(self, client: Any) -> None:
         self._safe_client_call(client, "loop_stop")
         self._safe_client_call(client, "disconnect")
         self._safe_close_client(client)
@@ -283,24 +304,86 @@ class CloudMqttPublisher:
 
     def _handle_connect(
         self,
-        _client: Any,
+        client: Any,
         _userdata: Any,
         _flags: Any,
         rc: Any,
         _properties: Any = None,
     ) -> None:
-        if rc == self._mqtt_success_code():
-            self._connected.set()
-            self._not_ready_warning_emitted = False
+        """Mark the publisher connected once the broker has accepted the session.
 
-    def _handle_disconnect(
-        self,
-        _client: Any,
-        _userdata: Any,
-        _rc: Any,
-        _properties: Any = None,
-    ) -> None:
-        self._connected.clear()
+        Runs on the paho network thread. Both callback API versions pass
+        ``(client, userdata, flags, rc[, properties])``.
+        """
+        if rc == self._mqtt_success_code():
+            self._reconnect_failures = 0
+            self._set_connected(True)
+            self._not_ready_warning_emitted = False
+            return
+        # The broker answered but refused the session: back off like any failure.
+        self._reconnect_failures += 1
+        self._schedule_reconnect_pause(client)
+
+    def _handle_disconnect(self, client: Any, _userdata: Any, *_args: Any) -> None:
+        """Mark the publisher disconnected after any loss of the connection.
+
+        Runs on the paho network thread. Callback API version 1 passes
+        ``(client, userdata, rc[, properties])``, version 2 passes
+        ``(client, userdata, disconnect_flags, reason_code, properties)``; the
+        arguments after ``userdata`` are not needed, so any number is accepted.
+        paho reconnects by itself after this returns.
+        """
+        self._set_connected(False)
+        self._schedule_reconnect_pause(client)
+
+    def _handle_connect_fail(self, client: Any, _userdata: Any = None) -> None:
+        """Lengthen the pause after an attempt that did not reach the broker."""
+        self._reconnect_failures += 1
+        self._schedule_reconnect_pause(client)
+
+    def _schedule_reconnect_pause(self, client: Any) -> None:
+        """Hand paho the pause before its next reconnect attempt.
+
+        paho doubles a fixed pause without randomness. A fixed pause makes every
+        installation that lost the same broker return in the same second, so the
+        pause is chosen here and given to paho as both minimum and maximum.
+        """
+        set_delay = getattr(client, "reconnect_delay_set", None)
+        if not callable(set_delay):
+            return
+        ceiling = min(
+            self._reconnect_max_delay,
+            self._reconnect_min_delay * (2 ** min(self._reconnect_failures, 16)),
+        )
+        pause = ceiling * random.uniform(_RECONNECT_JITTER_FLOOR, 1.0)
+        try:
+            set_delay(min_delay=pause, max_delay=pause)
+        except Exception as err:
+            _LOGGER.debug(
+                "MQTT reconnect pause not set for entry %s: %s", self._entry_id, err
+            )
+
+    def _set_connected(self, connected: bool) -> None:
+        """Change the connected flag from the paho thread or the event loop."""
+        loop = self._loop
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if loop is None or running is loop:
+            self._apply_connected(connected)
+            return
+        try:
+            loop.call_soon_threadsafe(self._apply_connected, connected)
+        except RuntimeError:
+            # The loop is closed: the integration is being unloaded.
+            return
+
+    def _apply_connected(self, connected: bool) -> None:
+        if connected and not self._stopped:
+            self._connected.set()
+        else:
+            self._connected.clear()
 
     def _drop_remaining_queue(self) -> int:
         dropped_count = 0

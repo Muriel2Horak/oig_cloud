@@ -14,6 +14,7 @@ from ..const import (
     TELEMETRY_MQTT_PREFIX,
 )
 from .cloud_contract import Transport, build_sink_payload, validate_producer_event
+from .logging import is_telemetry_opted_out
 from .mqtt_publisher import CloudMqttPublisher
 
 
@@ -89,12 +90,22 @@ async def async_setup_entry_telemetry(hass: Any, entry: Any) -> dict[str, Any]:
     """Create and store per-entry telemetry routing state."""
     entry_data = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
     emitter = SharedTelemetryEmitter(entry=entry)
+    opted_out = is_telemetry_opted_out(entry)
     telemetry_state: dict[str, Any] = {
         "emitter": emitter,
         "mqtt_publisher": None,
         "mqtt_sink": None,
     }
     entry_data["telemetry"] = telemetry_state
+    # The choice this setup honoured; a later change of it reloads the entry.
+    entry_data["telemetry_opted_out"] = opted_out
+
+    if opted_out:
+        _LOGGER.debug(
+            "Cloud telemetry switched off for entry %s; not connecting",
+            getattr(entry, "entry_id", "unknown"),
+        )
+        return telemetry_state
 
     mqtt_publisher = await _start_mqtt_publisher(entry)
     if mqtt_publisher is not None:

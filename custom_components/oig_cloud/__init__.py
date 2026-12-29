@@ -54,7 +54,7 @@ from .config_deprecation import (
     deprecation_status,
 )
 from .config.promote_defaults import promote_blank_enum_defaults
-from .shared.logging import resolve_no_telemetry
+from .shared.logging import is_telemetry_opted_out, resolve_no_telemetry
 
 
 BalancingManager: Any = None
@@ -2346,6 +2346,14 @@ async def async_update_options(
         if not new_dashboard_enabled:
             await _remove_frontend_panel(hass, config_entry)
             _LOGGER.debug("Ensuring dashboard panel is not registered (disabled)")
+
+    telemetry_choice_changed = (
+        "telemetry_opted_out" in hass_data
+        and hass_data["telemetry_opted_out"] != is_telemetry_opted_out(config_entry)
+    )
+    if telemetry_choice_changed and not new_options.get("_needs_reload"):
+        _LOGGER.info("Telemetry choice changed, reloading entry to apply it")
+        hass.async_create_task(hass.config_entries.async_reload(config_entry.entry_id))
 
     # Pokud byla označena potřeba reload, proveď ho
     if new_options.get("_needs_reload"):
