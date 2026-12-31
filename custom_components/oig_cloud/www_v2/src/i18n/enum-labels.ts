@@ -18,6 +18,9 @@ const CS_ENUM_LABELS: Record<string, string> = {
   'field.solar_forecast_mode.enum.daily': 'Denně v 06:00',
   'field.solar_forecast_mode.enum.daily_optimized': 'Denně, optimalizovaně (výchozí)',
 
+  'field.outage_reserve_level.enum.orange': 'Oranžová a červená',
+  'field.outage_reserve_level.enum.yellow': 'I žlutá, když ohrožuje elektrickou síť',
+
   // data_source_mode (Task 20, UX-SPEC §Step 8) — 'hybrid' deliberately has
   // NO entry: it is filtered out of rendered options in step-connection.ts,
   // never reaches this fallback.

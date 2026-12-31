@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Full battery ahead of ČHMÚ warnings that may bring the grid down.** A new battery setting,
+  off by default. For wind, thunderstorms, ice and heavy snow the planner charges to 100 % in the
+  cheapest hours left and keeps the battery full from two hours before the warning until it ends.
+  It answers orange and red warnings; yellow ones that concern the grid can be added.
+
+### Fixed
+- **Every ČHMÚ warning in the country was shown as local.** ČHMÚ sends district codes and no
+  geometry, and any code counted as a match. A warning is now local only when it was issued for
+  the district (ORP) the home lies in and for its altitude. The district is found from boundaries
+  bundled with the integration; the location is not sent anywhere.
+- A warning was lost when the same event started at the same hour in another district.
+
 ## [2.4.12] - 2026-12-29
 
 ### Fixed

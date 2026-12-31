@@ -46,6 +46,10 @@ class PlannerInputs:
     # Wear per kWh taken out of the battery (CZK/kWh). Fed from the battery cycle
     # cost option; 0 leaves wear out of the objective.
     battery_wear_czk_per_kwh: float = 0.0
+    # Energy wanted in the battery at the end of each interval (kWh, 0 = none),
+    # e.g. a full battery ahead of a storm. Unlike the planning minimum it may be
+    # out of reach; the plan then gets as close as the charge rate allows.
+    reserve_kwh: Optional[List[float]] = None
 
     @property
     def planning_min_kwh(self) -> float:
@@ -90,6 +94,9 @@ class PlannerInputs:
 
         if self.export_prices is not None and len(self.export_prices) != n_intervals:
             raise ValueError("Forecast lengths must match intervals count")
+
+        if self.reserve_kwh is not None and len(self.reserve_kwh) != n_intervals:
+            raise ValueError("Reserve length must match intervals count")
 
         if not (0.0 <= self.battery_wear_czk_per_kwh < float("inf")):
             raise ValueError("Battery wear must be a finite, non-negative cost")

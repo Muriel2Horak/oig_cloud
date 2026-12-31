@@ -214,7 +214,12 @@ class OigCloudChmuSensor(OigCloudSensor):
             # Fetch data pomocí aiohttp session z HA
             session = aiohttp_client.async_get_clientsession(self.hass)
 
-            warning_data = await chmu_api.get_warnings(latitude, longitude, session)
+            warning_data = await chmu_api.get_warnings(
+                latitude,
+                longitude,
+                session,
+                elevation=getattr(self.hass.config, "elevation", None),
+            )
 
             # Uložit data
             self._last_warning_data = warning_data

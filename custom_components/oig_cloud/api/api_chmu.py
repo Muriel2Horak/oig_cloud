@@ -2,7 +2,7 @@
 ČHMÚ (Český hydrometeorologický ústav) CAP XML API klient.
 
 Stahuje a parsuje CAP (Common Alerting Protocol) XML bulletiny s meteorologickými varováními.
-Filtruje varování podle GPS souřadnic (point-in-polygon/circle).
+Filtruje varování podle GPS souřadnic (okres ORP, případně polygon/circle).
 """
 
 import asyncio
@@ -17,10 +17,16 @@ from zoneinfo import ZoneInfo
 import aiohttp
 import async_timeout
 
+from .chmu_districts import find_district
+
 _LOGGER = logging.getLogger(__name__)
 
 # --- CAP 1.2 Namespace ---
 CAP_NS = "{urn:oasis:names:tc:emergency:cap:1.2}"
+
+# Kód obce s rozšířenou působností; jediné určení místa, které ČHMÚ posílá.
+DISTRICT_GEOCODE = "CISORP"
+METERS_PER_FOOT = 0.3048  # CAP udává výšky ve stopách
 
 # ČHMÚ CAP XML feed:
 # Původní URL (www.chmi.cz/.../XOCZ50_OKPR.xml) je nově 404; ČHMÚ přesunulo CAP do open data.
@@ -29,10 +35,10 @@ CHMU_CAP_BASE_URL = "https://opendata.chmi.cz/meteorology/weather/alerts/cap/"
 
 # Severity mapping podle CAP 1.2 standardu
 SEVERITY_MAP: Dict[str, int] = {
-    "Minor": 1,  # Žluté varování
-    "Moderate": 2,  # Oranžové varování
-    "Severe": 3,  # Červené varování
-    "Extreme": 4,  # Fialové varování
+    "Minor": 1,  # Bez výstrahy / informace
+    "Moderate": 2,  # Žlutá výstraha (nízký stupeň)
+    "Severe": 3,  # Oranžová výstraha (vysoký stupeň)
+    "Extreme": 4,  # Červená výstraha (extrémní stupeň)
 }
 
 # Fallback: ČHMÚ awareness level (pokud severity chybí)
@@ -306,10 +312,19 @@ class ChmuApi:
                     "polygon": polygon,
                     "circle": circle,
                     "geocodes": geocodes,
+                    "altitude_m": self._parse_feet(area_elem, "altitude"),
+                    "ceiling_m": self._parse_feet(area_elem, "ceiling"),
                 }
             )
 
         return areas
+
+    def _parse_feet(self, area_elem: ET.Element, tag: str) -> Optional[float]:
+        """Výškové omezení oblasti v metrech, None když chybí."""
+        try:
+            return float(self._get_text(area_elem, tag, "")) * METERS_PER_FOOT
+        except ValueError:
+            return None
 
     def _parse_polygon(self, polygon_text: str) -> Optional[List[Tuple[float, float]]]:
         """
@@ -459,7 +474,12 @@ class ChmuApi:
     # ---------- Geometrické filtrování ----------
 
     def _filter_by_location(
-        self, alerts: List[Dict[str, Any]], latitude: float, longitude: float
+        self,
+        alerts: List[Dict[str, Any]],
+        latitude: float,
+        longitude: float,
+        district: Optional[str] = None,
+        elevation: Optional[float] = None,
     ) -> Tuple[List[Dict[str, Any]], str]:
         """
         Filtrování varování podle GPS souřadnic.
@@ -468,10 +488,13 @@ class ChmuApi:
             alerts: Seznam všech varování
             latitude: GPS latitude
             longitude: GPS longitude
+            district: Kód ORP místa (CISORP), None když není známý
+            elevation: Nadmořská výška místa v metrech, None když není známá
 
         Returns:
             (filtered_alerts, filter_method)
-            filter_method: "polygon_match", "circle_match", "geocode_fallback", nebo "no_filter"
+            filter_method: "polygon_match", "circle_match", "district_match",
+            "geocode_fallback", nebo "no_filter"
         """
         local_alerts = []
         filter_method = "no_filter"
@@ -479,7 +502,9 @@ class ChmuApi:
         point = (latitude, longitude)
         for alert in alerts:
             for area in alert.get("areas", []):
-                matched, method = self._match_area(area, point)
+                if not self._altitude_applies(area, elevation):
+                    continue
+                matched, method = self._match_area(area, point, district)
                 if matched:
                     local_alerts.append(alert)
                     filter_method = method
@@ -489,8 +514,24 @@ class ChmuApi:
 
         return local_alerts, filter_method
 
+    @staticmethod
+    def _altitude_applies(area: Dict[str, Any], elevation: Optional[float]) -> bool:
+        """Výstraha „nad 700 m“ neplatí pro dům v údolí.
+
+        Nulovou výšku má Home Assistant, dokud ji nikdo nenastaví.
+        """
+        if not elevation:
+            return True
+        lowest, highest = area.get("altitude_m"), area.get("ceiling_m")
+        return (lowest is None or elevation >= lowest) and (
+            highest is None or elevation <= highest
+        )
+
     def _match_area(
-        self, area: Dict[str, Any], point: Tuple[float, float]
+        self,
+        area: Dict[str, Any],
+        point: Tuple[float, float],
+        district: Optional[str] = None,
     ) -> Tuple[bool, str]:
         if area.get("polygon"):
             if self._point_in_polygon(point, area["polygon"]):
@@ -504,9 +545,19 @@ class ChmuApi:
         ):
             return True, "circle_match"
 
-        if area.get("geocodes"):
-            return True, "geocode_fallback"
+        return self._match_geocodes(area.get("geocodes") or [], district)
 
+    @staticmethod
+    def _match_geocodes(
+        geocodes: List[Dict[str, str]], district: Optional[str]
+    ) -> Tuple[bool, str]:
+        codes = {g["value"] for g in geocodes if g["name"] == DISTRICT_GEOCODE}
+        if district and codes:
+            matched = district in codes
+            return matched, "district_match" if matched else "no_filter"
+        # Bez známého okresu nelze výstrahu vyloučit.
+        if geocodes:
+            return True, "geocode_fallback"
         return False, "no_filter"
 
     def _point_in_polygon(
@@ -658,6 +709,9 @@ class ChmuApi:
                 result.remove(seen[key])
                 seen[key] = alert
                 result.append(alert)
+            elif lang == "cs" and alert not in result:
+                # Stejný jev od stejné hodiny pro jiné okresy nebo s jiným koncem.
+                result.append(alert)
 
         return result
 
@@ -668,6 +722,7 @@ class ChmuApi:
         latitude: float,
         longitude: float,
         session: Optional[aiohttp.ClientSession] = None,
+        elevation: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Stažení a zpracování ČHMÚ varování.
@@ -676,6 +731,7 @@ class ChmuApi:
             latitude: GPS latitude
             longitude: GPS longitude
             session: aiohttp session (pokud None, vytvoří se nový)
+            elevation: Nadmořská výška v metrech (0 nebo None = neznámá)
 
         Returns:
             Dict s daty:
@@ -688,7 +744,8 @@ class ChmuApi:
                 "local_warnings_count": 2,
                 "highest_severity_cz": 3,
                 "gps_location": {"latitude": ..., "longitude": ...},
-                "filter_method": "polygon_match",
+                "district": "2101",  # ORP místa, None mimo ČR
+                "filter_method": "district_match",
                 "last_update": "2025-10-24T10:15:23+02:00",
                 "source": "ČHMÚ CAP Feed",
             }
@@ -715,8 +772,9 @@ class ChmuApi:
             all_alerts = self._prefer_czech_language(all_alerts)
 
             # 4. Filtrovat podle lokality
+            district = await asyncio.to_thread(find_district, latitude, longitude)
             local_alerts, filter_method = self._filter_by_location(
-                all_alerts, latitude, longitude
+                all_alerts, latitude, longitude, district, elevation
             )
 
             # 5. Vybrat top lokální varování
@@ -742,6 +800,7 @@ class ChmuApi:
                     "latitude": latitude,
                     "longitude": longitude,
                 },
+                "district": district,
                 "filter_method": filter_method,
                 "last_update": datetime.now(self.timezone).isoformat(),
                 "source": "ČHMÚ CAP Feed",

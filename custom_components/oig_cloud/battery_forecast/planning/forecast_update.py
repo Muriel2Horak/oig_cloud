@@ -48,6 +48,7 @@ from ..timeline.planner import (
 from ..types import CBB_MODE_NAMES, MIN_MODE_DURATION
 from . import auto_switch as auto_switch_module
 from . import mode_guard as mode_guard_module
+from .outage_reserve import outage_warnings, reserve_per_slot
 
 _LOGGER = logging.getLogger(__name__)
 ISO_TZ_OFFSET = "+00:00"
@@ -1176,6 +1177,28 @@ def _battery_wear_czk_per_kwh(opts: Any) -> float:
     return wear if math.isfinite(wear) and wear >= 0 else DEFAULT_BOILER_BATTERY_CYCLE_COST
 
 
+def _outage_reserve(
+    sensor: Any, opts: Any, spot_prices: list[dict[str, Any]], max_capacity: float
+) -> tuple[list[float] | None, list[dict[str, Any]]]:
+    """Reserve per slot and the warnings behind it. Bad warning data must not
+    cost the plan: it is then made as if there were no warning."""
+    try:
+        warnings = outage_warnings(
+            opts,
+            getattr(getattr(sensor, "coordinator", None), "chmu_warning_data", None),
+            dt_util.now(),
+        )
+        return (
+            reserve_per_slot(warnings, spot_prices, max_capacity),
+            [warning.as_dict() for warning in warnings],
+        )
+    except Exception as err:
+        _LOGGER.warning(
+            "Outage reserve skipped, ČHMÚ data unusable: %s", err.__class__.__name__
+        )
+        return None, []
+
+
 def _with_slot_times(
     trace: list[dict[str, Any]], spot_prices: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -1268,6 +1291,9 @@ def _run_planner(
         # The box's own mode: leaving it costs a switch, so that a rerun on a
         # close call does not flip the box for nothing.
         get_current_mode = getattr(sensor, "_get_current_mode", None)
+        reserve_kwh, reserve_warnings = _outage_reserve(
+            sensor, opts, spot_prices, max_capacity
+        )
 
         planner_inputs = PlannerInputs(
             current_soc_kwh=current_capacity,
@@ -1282,11 +1308,13 @@ def _run_planner(
             export_prices=export_price_list,
             current_mode=get_current_mode() if callable(get_current_mode) else None,
             battery_wear_czk_per_kwh=_battery_wear_czk_per_kwh(opts),
+            reserve_kwh=reserve_kwh,
         )
 
         result = plan_battery_schedule(planner_inputs)
         charging_metrics = dict(getattr(sensor, "_charging_metrics", {}) or {})
         charging_metrics.pop("planner_failure_class", None)
+        charging_metrics["outage_reserve_warnings"] = reserve_warnings
         charging_metrics["planner_decision_trace"] = _with_slot_times(
             build_planner_decision_trace(result.decisions, planner_inputs), spot_prices
         )

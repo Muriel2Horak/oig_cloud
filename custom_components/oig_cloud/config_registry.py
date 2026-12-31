@@ -340,6 +340,11 @@ _register(
           max=10.0, step=0.1),
     Field("ups_opportunistic_charge_rate_kw", "battery", float, default=2.8, min=0.5,
           max=10.0, step=0.1),
+    # Full battery ahead of ČHMÚ warnings that may bring the grid down. Needs the
+    # enable_chmu_warnings module as its source.
+    Field("outage_reserve_enabled", "battery", bool, default=False),
+    Field("outage_reserve_level", "battery", str, default="orange",
+          enum=("orange", "yellow"), show_if=("outage_reserve_enabled", (True,))),
 )
 
 # --- section: solar ---------------------------------------------------------
