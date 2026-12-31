@@ -166,12 +166,17 @@ class OigCloudChmuSensor(OigCloudSensor):
         except Exception as e:
             _LOGGER.warning("🌦️ Failed to save persistent data: %s", e)
 
+    def _stored_without_district(self) -> bool:
+        """Data uložila verze do 2.4.12, která brala jako místní celou republiku."""
+        data = self._last_warning_data
+        return data is not None and "district" not in data
+
     def _should_fetch_data(self) -> bool:
         """Rozhodne zda je potřeba načíst nová data."""
         current_time = time.time()
 
-        # Pokud nemáme žádná data
-        if not self._last_api_call:
+        # Pokud nemáme žádná použitelná data
+        if not self._last_api_call or self._stored_without_district():
             return True
 
         time_since_last = current_time - self._last_api_call
