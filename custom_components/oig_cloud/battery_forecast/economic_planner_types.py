@@ -59,6 +59,10 @@ class PlannerInputs:
     def charge_rate_per_interval(self) -> float:
         return self.charge_rate_kw * (INTERVAL_MINUTES / 60.0)
 
+    def _optional_series_match(self, n_intervals: int) -> bool:
+        given = [s for s in (self.export_prices, self.reserve_kwh) if s is not None]
+        return all(len(series) == n_intervals for series in given)
+
     def __post_init__(self) -> None:
         if self.max_capacity_kwh <= 0:
             raise ValueError("Max capacity must be positive")
@@ -92,11 +96,8 @@ class PlannerInputs:
         if any(load < 0 for load in self.load_forecast):
             raise ValueError("Load forecast cannot be negative")
 
-        if self.export_prices is not None and len(self.export_prices) != n_intervals:
+        if not self._optional_series_match(n_intervals):
             raise ValueError("Forecast lengths must match intervals count")
-
-        if self.reserve_kwh is not None and len(self.reserve_kwh) != n_intervals:
-            raise ValueError("Reserve length must match intervals count")
 
         if not (0.0 <= self.battery_wear_czk_per_kwh < float("inf")):
             raise ValueError("Battery wear must be a finite, non-negative cost")

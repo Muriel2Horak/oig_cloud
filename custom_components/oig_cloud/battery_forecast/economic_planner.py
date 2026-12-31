@@ -546,12 +546,6 @@ def _served_moment(
         moment_type = "PLANNING_MIN"
         interval = breach.interval if breach else first
         deficit = breach.deficit_kwh if breach else 0.0
-    elif reason == REASON_OUTAGE_RESERVE and inputs.reserve_kwh is not None:
-        moment_type = "OUTAGE_RESERVE"
-        interval = next(
-            (i for i in range(first, len(slots)) if inputs.reserve_kwh[i] > 0.0), last
-        )
-        deficit = max(0.0, inputs.reserve_kwh[interval] - slots[first].soc_before_kwh)
     elif reason != REASON_END_OF_HORIZON:
         later_discharges = [
             i for i in range(last + 1, len(slots)) if slots[i].discharge_kwh > _ENERGY_EPS_KWH
@@ -572,19 +566,27 @@ def _served_moment(
     )
 
 
-def _ups_decisions(
-    slots: List[_PlannedSlot],
-    inputs: PlannerInputs,
-    baseline_moments: List[CriticalMoment],
-    total_cost: float,
-    for_reserve: Set[int],
-) -> List[Decision]:
-    """One decision per run of neighbouring UPS slots that share a reason.
+def _reserve_moment(
+    block: List[int], slots: List[_PlannedSlot], reserve_kwh: List[float]
+) -> CriticalMoment:
+    """The first interval at or after the block that wants the reserve."""
+    first = block[0]
+    interval = next(
+        (i for i in range(first, len(slots)) if reserve_kwh[i] > 0.0), block[-1]
+    )
+    soc_before = slots[first].soc_before_kwh
+    return CriticalMoment(
+        type="OUTAGE_RESERVE",
+        interval=interval,
+        deficit_kwh=max(0.0, reserve_kwh[interval] - soc_before),
+        intervals_needed=len(block),
+        must_start_charging=first,
+        soc_kwh=soc_before,
+    )
 
-    Not one per slot: the trace is published as a sensor attribute, a plan can
-    hold UPS for most of the horizon, and the recorder drops every attribute of
-    a state above 16 KiB. ``charge_intervals`` still names each slot.
-    """
+
+def _ups_reasons(slots: List[_PlannedSlot], inputs: PlannerInputs) -> Dict[int, str]:
+    """Why each UPS slot is in the plan."""
     floor_kwh = inputs.planning_min_kwh
     without_floor = _ups_slots(_optimize_modes(inputs, inputs.hw_min_kwh))
     without_switch_cost = _ups_slots(
@@ -594,17 +596,30 @@ def _ups_decisions(
     for i in range(len(slots) - 2, -1, -1):
         lowest_later_soc[i] = min(lowest_later_soc[i + 1], slots[i + 1].soc_after_kwh)
 
-    blocks: List[Tuple[str, List[int]]] = []
-    for i, slot in enumerate(slots):
-        if slot.mode != _HOME_UPS:
-            continue
-        reason = (
-            REASON_OUTAGE_RESERVE
-            if i in for_reserve
-            else _ups_slot_reason(
-                i, slot, without_floor, without_switch_cost, floor_kwh, lowest_later_soc[i]
-            )
+    reasons = {
+        i: _ups_slot_reason(
+            i, slots[i], without_floor, without_switch_cost, floor_kwh, lowest_later_soc[i]
         )
+        for i in sorted(_ups_slots(slots))
+    }
+    reasons.update(dict.fromkeys(_reserve_slots(slots, inputs), REASON_OUTAGE_RESERVE))
+    return reasons
+
+
+def _ups_decisions(
+    slots: List[_PlannedSlot],
+    inputs: PlannerInputs,
+    baseline_moments: List[CriticalMoment],
+    total_cost: float,
+) -> List[Decision]:
+    """One decision per run of neighbouring UPS slots that share a reason.
+
+    Not one per slot: the trace is published as a sensor attribute, a plan can
+    hold UPS for most of the horizon, and the recorder drops every attribute of
+    a state above 16 KiB. ``charge_intervals`` still names each slot.
+    """
+    blocks: List[Tuple[str, List[int]]] = []
+    for i, reason in _ups_reasons(slots, inputs).items():
         if blocks and blocks[-1][0] == reason and blocks[-1][1][-1] == i - 1:
             blocks[-1][1].append(i)
         else:
@@ -612,7 +627,11 @@ def _ups_decisions(
 
     decisions: List[Decision] = []
     for reason, block in blocks:
-        moment = _served_moment(reason, block, slots, inputs, baseline_moments)
+        moment = (
+            _reserve_moment(block, slots, inputs.reserve_kwh or [])
+            if reason == REASON_OUTAGE_RESERVE
+            else _served_moment(reason, block, slots, inputs, baseline_moments)
+        )
         first_slot, last_slot = slots[block[0]], slots[block[-1]]
         extra_cost = first_slot.home1_extra_cost_czk
         decisions.append(
@@ -696,13 +715,7 @@ def plan_battery_schedule(inputs: PlannerInputs) -> PlannerResult:
 
         critical_moments = find_critical_moments(baseline_states, inputs)
         decisions = (
-            _ups_decisions(
-                slots,
-                inputs,
-                critical_moments,
-                total_cost,
-                _reserve_slots(slots, inputs),
-            )
+            _ups_decisions(slots, inputs, critical_moments, total_cost)
             if _HOME_UPS in modes
             else []
         )

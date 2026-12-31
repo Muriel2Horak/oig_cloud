@@ -55,6 +55,15 @@ class ChmuApiError(Exception):
     pass
 
 
+def _district_codes(area: Dict[str, Any]) -> set[str]:
+    """Kódy ORP, pro které oblast výstrahy platí."""
+    return {
+        geocode["value"]
+        for geocode in area.get("geocodes") or []
+        if geocode["name"] == DISTRICT_GEOCODE
+    }
+
+
 class ChmuApi:
     """API klient pro ČHMÚ CAP XML bulletiny."""
 
@@ -67,6 +76,8 @@ class ChmuApi:
         self._last_data: Dict[str, Any] = {}
         self._cache_time: Optional[datetime] = None
         self.timezone = ZoneInfo("Europe/Prague")
+        # Nadmořská výška domu v metrech; 0 nebo None = neznámá.
+        self.elevation: Optional[float] = None
         self._session: Optional[aiohttp.ClientSession] = None
 
     # ---------- Cache management ----------
@@ -474,12 +485,7 @@ class ChmuApi:
     # ---------- Geometrické filtrování ----------
 
     def _filter_by_location(
-        self,
-        alerts: List[Dict[str, Any]],
-        latitude: float,
-        longitude: float,
-        district: Optional[str] = None,
-        elevation: Optional[float] = None,
+        self, alerts: List[Dict[str, Any]], latitude: float, longitude: float
     ) -> Tuple[List[Dict[str, Any]], str]:
         """
         Filtrování varování podle GPS souřadnic.
@@ -488,13 +494,10 @@ class ChmuApi:
             alerts: Seznam všech varování
             latitude: GPS latitude
             longitude: GPS longitude
-            district: Kód ORP místa (CISORP), None když není známý
-            elevation: Nadmořská výška místa v metrech, None když není známá
 
         Returns:
             (filtered_alerts, filter_method)
-            filter_method: "polygon_match", "circle_match", "district_match",
-            "geocode_fallback", nebo "no_filter"
+            filter_method: "polygon_match", "circle_match", "geocode_fallback", nebo "no_filter"
         """
         local_alerts = []
         filter_method = "no_filter"
@@ -502,9 +505,7 @@ class ChmuApi:
         point = (latitude, longitude)
         for alert in alerts:
             for area in alert.get("areas", []):
-                if not self._altitude_applies(area, elevation):
-                    continue
-                matched, method = self._match_area(area, point, district)
+                matched, method = self._match_area(area, point)
                 if matched:
                     local_alerts.append(alert)
                     filter_method = method
@@ -513,6 +514,39 @@ class ChmuApi:
             # Pokračujeme dále - chceme projít VŠECHNY výstrahy, ne jen první match
 
         return local_alerts, filter_method
+
+    def _narrow_to_district(
+        self,
+        alerts: List[Dict[str, Any]],
+        filter_method: str,
+        district: Optional[str],
+        elevation: Optional[float],
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        """Ponechá výstrahy vydané pro okres a výšku, kde místo leží.
+
+        ČHMÚ neposílá geometrii, jen kódy ORP, a samotná přítomnost kódu ještě
+        neznamená, že výstraha platí tady. Mimo ČR okres neznáme a výstrahu
+        podle něj vyloučit nejde.
+        """
+        if not district:
+            return alerts, filter_method
+        local = [
+            alert
+            for alert in alerts
+            if any(
+                self._altitude_applies(area, elevation)
+                and self._covers_district(area, district)
+                for area in alert.get("areas", [])
+            )
+        ]
+        if filter_method == "geocode_fallback":
+            filter_method = "district_match"
+        return local, filter_method
+
+    @staticmethod
+    def _covers_district(area: Dict[str, Any], district: str) -> bool:
+        codes = _district_codes(area)
+        return not codes or district in codes
 
     @staticmethod
     def _altitude_applies(area: Dict[str, Any], elevation: Optional[float]) -> bool:
@@ -528,10 +562,7 @@ class ChmuApi:
         )
 
     def _match_area(
-        self,
-        area: Dict[str, Any],
-        point: Tuple[float, float],
-        district: Optional[str] = None,
+        self, area: Dict[str, Any], point: Tuple[float, float]
     ) -> Tuple[bool, str]:
         if area.get("polygon"):
             if self._point_in_polygon(point, area["polygon"]):
@@ -545,19 +576,9 @@ class ChmuApi:
         ):
             return True, "circle_match"
 
-        return self._match_geocodes(area.get("geocodes") or [], district)
-
-    @staticmethod
-    def _match_geocodes(
-        geocodes: List[Dict[str, str]], district: Optional[str]
-    ) -> Tuple[bool, str]:
-        codes = {g["value"] for g in geocodes if g["name"] == DISTRICT_GEOCODE}
-        if district and codes:
-            matched = district in codes
-            return matched, "district_match" if matched else "no_filter"
-        # Bez známého okresu nelze výstrahu vyloučit.
-        if geocodes:
+        if area.get("geocodes"):
             return True, "geocode_fallback"
+
         return False, "no_filter"
 
     def _point_in_polygon(
@@ -698,7 +719,12 @@ class ChmuApi:
         result = []
 
         for alert in alerts:
-            key = f"{alert.get('event', '')}_{alert.get('onset', '')}"
+            # Stejný jev od stejné hodiny může platit i jinde nebo s jiným koncem.
+            codes = sorted(set().union(*map(_district_codes, alert.get("areas", []))))
+            key = (
+                f"{alert.get('event', '')}_{alert.get('onset', '')}"
+                f"_{alert.get('expires', '')}_{codes}"
+            )
             lang = alert.get("language", "en")
 
             if key not in seen:
@@ -708,9 +734,6 @@ class ChmuApi:
                 # Nahradit anglické českým
                 result.remove(seen[key])
                 seen[key] = alert
-                result.append(alert)
-            elif lang == "cs" and alert not in result:
-                # Stejný jev od stejné hodiny pro jiné okresy nebo s jiným koncem.
                 result.append(alert)
 
         return result
@@ -722,7 +745,6 @@ class ChmuApi:
         latitude: float,
         longitude: float,
         session: Optional[aiohttp.ClientSession] = None,
-        elevation: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Stažení a zpracování ČHMÚ varování.
@@ -731,7 +753,6 @@ class ChmuApi:
             latitude: GPS latitude
             longitude: GPS longitude
             session: aiohttp session (pokud None, vytvoří se nový)
-            elevation: Nadmořská výška v metrech (0 nebo None = neznámá)
 
         Returns:
             Dict s daty:
@@ -774,7 +795,10 @@ class ChmuApi:
             # 4. Filtrovat podle lokality
             district = await asyncio.to_thread(find_district, latitude, longitude)
             local_alerts, filter_method = self._filter_by_location(
-                all_alerts, latitude, longitude, district, elevation
+                all_alerts, latitude, longitude
+            )
+            local_alerts, filter_method = self._narrow_to_district(
+                local_alerts, filter_method, district, self.elevation
             )
 
             # 5. Vybrat top lokální varování

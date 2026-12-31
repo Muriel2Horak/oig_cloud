@@ -215,7 +215,7 @@ def test_the_plan_says_why_and_does_not_show_the_penalty_as_money() -> None:
 
 
 def test_a_reserve_of_the_wrong_length_is_refused() -> None:
-    with pytest.raises(ValueError, match="Reserve length"):
+    with pytest.raises(ValueError, match="lengths must match"):
         _inputs([1.0], PRICES)
 
 

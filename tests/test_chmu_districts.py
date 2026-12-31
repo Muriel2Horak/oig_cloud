@@ -56,10 +56,17 @@ def _alert(*codes: str, **area) -> dict:
     }
 
 
+def _local(alerts, district, elevation=None):
+    api = ChmuApi()
+    return api._narrow_to_district(
+        *api._filter_by_location(alerts, *KLADNO), district, elevation
+    )
+
+
 def test_a_warning_for_other_districts_is_not_local() -> None:
     here, elsewhere = _alert("2101", "2109"), _alert("2120", "7102")
 
-    local, method = ChmuApi()._filter_by_location([here, elsewhere], *KLADNO, "2109")
+    local, method = _local([here, elsewhere], "2109")
 
     assert local == [here]
     assert method == "district_match"
@@ -68,10 +75,7 @@ def test_a_warning_for_other_districts_is_not_local() -> None:
 def test_an_unknown_district_cannot_rule_a_warning_out() -> None:
     alert = _alert("7102")
 
-    assert ChmuApi()._filter_by_location([alert], 48.2, 16.37) == (
-        [alert],
-        "geocode_fallback",
-    )
+    assert _local([alert], None) == ([alert], "geocode_fallback")
 
 
 @pytest.mark.parametrize(
@@ -87,7 +91,7 @@ def test_an_unknown_district_cannot_rule_a_warning_out() -> None:
 def test_a_mountain_warning_does_not_reach_the_valley(elevation, area, applies) -> None:
     alert = _alert("2109", **area)
 
-    local, _ = ChmuApi()._filter_by_location([alert], *KLADNO, "2109", elevation)
+    local, _ = _local([alert], "2109", elevation)
 
     assert bool(local) is applies
 
