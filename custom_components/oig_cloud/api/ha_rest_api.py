@@ -144,7 +144,7 @@ try:
     from ..ai_task import MODEL_CHAINS
 except ImportError:
     MODEL_CHAINS = {
-        "groq": ("qwen/qwen3.8-27b", "groq/compound-mini"),
+        "groq": ("qwen/qwen3.8-27b", "openai/gpt-oss-20b"),
         "nvidia": ("z-ai/glm-5.2",),
     }
 

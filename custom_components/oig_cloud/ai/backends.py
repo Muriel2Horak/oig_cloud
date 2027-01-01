@@ -26,6 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_S = 30
 MAX_TEXT_RESPONSE_CHARS = 64_000
+GROQ_TEXT_ANSWER_TOKENS = 2000
 MAX_TEXT_RESPONSE_BYTES = 128_000
 
 # Provider is a CO-EQUAL choice (SCOPE-REVISION #8). Deliberately NO "recommended"
@@ -246,6 +247,24 @@ async def _provider_error_code(resp: Any) -> str:
     return "-"
 
 
+async def _provider_token_numbers(resp: Any) -> str:
+    """"limit=8000 requested=9120" from a provider's size refusal, or "-".
+
+    Only the two numbers leave the message, which can echo request content.
+    """
+    try:
+        body = await resp.json(content_type=None)
+        message = str(body["error"]["message"])
+    except Exception:  # noqa: BLE001 — diagnostics must never raise
+        return "-"
+    found = [
+        f"{name.lower()}={match.group(1)}"
+        for name in ("Limit", "Requested")
+        if (match := re.search(rf"\b{name}:? (\d{{1,9}})\b", message))
+    ]
+    return " ".join(found) or "-"
+
+
 def _validated_task(task: str) -> str:
     if not isinstance(task, str) or task not in ALLOWED_TASKS:
         raise ValueError("unknown AI task")
@@ -411,6 +430,22 @@ class OpenAiCompatBackend:
             )
         return None
 
+    def _groq_text_options(self, model: str) -> Dict[str, Any]:
+        """Groq's own request fields; a custom host must not receive them.
+
+        The free plan allows 8,000 tokens a minute and the room asked for the
+        answer counts, so it is stated. Reasoning is kept out of that room: qwen
+        can turn it off, gpt-oss only lower it.
+        """
+        if self._provider != "groq" or not _is_canonical_groq_endpoint(self._base_url):
+            return {}
+        options: Dict[str, Any] = {"max_completion_tokens": GROQ_TEXT_ANSWER_TOKENS}
+        if model.startswith("qwen"):
+            options["reasoning_effort"] = "none"
+        elif model.startswith("openai/gpt-oss"):
+            options["reasoning_effort"] = "low"
+        return options
+
     async def _try_model_text(
         self, model: str, system_prompt: str, user_message: str,
     ) -> tuple[str | None, str | None]:
@@ -423,12 +458,7 @@ class OpenAiCompatBackend:
             ],
             "temperature": 0,
         }
-        if (
-            self._provider == "groq"
-            and _is_canonical_groq_endpoint(self._base_url)
-            and model.startswith("qwen")
-        ):
-            payload["reasoning_effort"] = "none"
+        payload.update(self._groq_text_options(model))
         try:
             async with self._session.post(
                 f"{self._base_url}/chat/completions", headers=self._headers,
@@ -437,8 +467,9 @@ class OpenAiCompatBackend:
                 if resp.status != 200:
                     code = _classify_http_status(resp.status)
                     _LOGGER.warning(
-                        "AI text: provider=%s model=%s http=%s provider_code=%s",
+                        "AI text: provider=%s model=%s http=%s provider_code=%s tokens=%s",
                         self._provider, model, resp.status, await _provider_error_code(resp),
+                        await _provider_token_numbers(resp),
                     )
                     return None, code
                 try:
@@ -460,7 +491,8 @@ class OpenAiCompatBackend:
                 and "</think>" in msg_content
             ):
                 msg_content = msg_content.split("</think>", 1)[1]
-            return msg_content, None
+            # A silent non-answer: let the next model try.
+            return (msg_content, None) if msg_content.strip() else (None, "invalid_response")
         except (asyncio.TimeoutError, TimeoutError):
             return None, "timeout"
         except (KeyError, TypeError):

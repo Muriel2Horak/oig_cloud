@@ -43,12 +43,13 @@ MODEL_CHAINS: dict[str, tuple[str, ...]] = {
     # Fallbacks verified against the live Groq catalogue 2026-09-05: the two
     # llama entries this chain used to carry are gone (404 model_not_found),
     # so the "chain" was a single model with no failover — one hiccup and the
-    # whole call returned nothing. The gpt-oss models answer 200 with EMPTY
-    # content, which is worse than a 404 (a silent non-answer), so they are
-    # deliberately not used here.
+    # whole call returned nothing. The gpt-oss models answered 200 with EMPTY
+    # content while their reasoning ate the answer's room; the backend now asks
+    # them for low reasoning and treats an empty answer as a failure.
+    # 2027-01-01: groq/compound-mini was shut down by Groq on 2026-09-21.
     # 2026-11-05: qwen/qwen3.6-27b now answers 404 model_not_found (seen on
     # the owner's HA via the text-path log), so it is dropped.
-    "groq": ("qwen/qwen3.8-27b", "groq/compound-mini"),
+    "groq": ("qwen/qwen3.8-27b", "openai/gpt-oss-20b"),
     "nvidia": (
         # 6 named flagships (DECISIONS P1 order)
         "z-ai/glm-5.2",

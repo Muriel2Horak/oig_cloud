@@ -422,7 +422,7 @@ def test_groq_chain_matches_p10_order():
     # qwen/qwen3.6-27b answered HTTP 404 model_not_found on the owner's HA on
     # 2026-11-05 (logged by the text path), so every call burned a failed
     # attempt before qwen3.8-27b answered. A dead model must not head the chain.
-    assert ai_task.MODEL_CHAINS["groq"] == ("qwen/qwen3.8-27b", "groq/compound-mini")
+    assert ai_task.MODEL_CHAINS["groq"] == ("qwen/qwen3.8-27b", "openai/gpt-oss-20b")
     assert "qwen/qwen3.6-27b" not in ai_task.MODEL_CHAINS["groq"]
 
 
