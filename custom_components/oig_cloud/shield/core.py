@@ -26,6 +26,13 @@ CHECK_INTERVAL_SECONDS = 120  # Backup check every 2 minutes (primary: event-dri
 SERVICE_SET_BOX_MODE = "oig_cloud.set_box_mode"
 
 
+def _watch_proxy_result(entity_ids: list[str], service_info: Dict[str, Any]) -> None:
+    """Add the proxy's result entity when the pending service wrote through the proxy."""
+    params = service_info.get("params") or {}
+    if params.get(WRITES_KEY) and PROXY_RESULT_ENTITY_ID not in entity_ids:
+        entity_ids.append(PROXY_RESULT_ENTITY_ID)
+
+
 class ServiceShield:
     """OIG Cloud Service Shield - ochrana před neočekávanými změnami."""
 
@@ -266,10 +273,12 @@ class ServiceShield:
                 if power_entity and power_entity not in entity_ids:
                     entity_ids.append(power_entity)
 
-            params = service_info.get("params") or {}
-            if params.get(WRITES_KEY) and PROXY_RESULT_ENTITY_ID not in entity_ids:
-                entity_ids.append(PROXY_RESULT_ENTITY_ID)
+            _watch_proxy_result(entity_ids, service_info)
         return entity_ids
+
+    def _record_if_proxy_result(self, entity_id: Any, new_state: Any) -> None:
+        if entity_id == PROXY_RESULT_ENTITY_ID:
+            self.record_proxy_result(new_state)
 
     @callback
     def _on_entity_state_changed(self, event: Any) -> None:
@@ -280,8 +289,7 @@ class ServiceShield:
         if not new_state:
             return
 
-        if entity_id == PROXY_RESULT_ENTITY_ID:
-            self.record_proxy_result(new_state)
+        self._record_if_proxy_result(entity_id, new_state)
 
         _LOGGER.debug(
             "[OIG Shield] Detekována změna entity %s na '%s' - spouštím kontrolu",
