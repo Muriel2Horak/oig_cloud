@@ -786,10 +786,7 @@ def _ups_slot_reason(
     without_switch_cost: Set[int],
     floor_kwh: float,
     lowest_later_soc: float,
-    required: bool = False,
 ) -> str:
-    if required:
-        return REASON_EV_ON_BACKUP
     if slot.soc_before_kwh < floor_kwh - _ENERGY_EPS_KWH:
         return REASON_FLOOR_RECOVERY
     # Counterfactuals, not the slot's own figures: with flat prices a charge well
@@ -824,10 +821,7 @@ def _served_moment(
     deficit = 0.0
     price: Optional[float] = None
 
-    if reason == REASON_EV_ON_BACKUP:
-        interval = first
-        moment_type = "EV_ON_BACKUP"
-    elif reason in _FLOOR_REASONS:
+    if reason in _FLOOR_REASONS:
         breach = next((m for m in baseline_moments if m.interval >= first), None)
         moment_type = "PLANNING_MIN"
         interval = breach.interval if breach else first
@@ -852,6 +846,20 @@ def _served_moment(
     )
 
 
+def _ev_on_backup_moment(block: List[int], slots: List[_PlannedSlot]) -> CriticalMoment:
+    """The car charges in the block itself, so the block serves its own start."""
+    first = block[0]
+    return CriticalMoment(
+        type="EV_ON_BACKUP",
+        interval=first,
+        deficit_kwh=0.0,
+        intervals_needed=len(block),
+        must_start_charging=first,
+        soc_kwh=slots[first].soc_before_kwh,
+        price_czk=None,
+    )
+
+
 def _reserve_moment(
     block: List[int], slots: List[_PlannedSlot], reserve_kwh: List[float]
 ) -> CriticalMoment:
@@ -871,6 +879,20 @@ def _reserve_moment(
     )
 
 
+def _block_moment(
+    reason: str,
+    block: List[int],
+    slots: List[_PlannedSlot],
+    inputs: PlannerInputs,
+    baseline_moments: List[CriticalMoment],
+) -> CriticalMoment:
+    if reason == REASON_OUTAGE_RESERVE:
+        return _reserve_moment(block, slots, inputs.reserve_kwh or [])
+    if reason == REASON_EV_ON_BACKUP:
+        return _ev_on_backup_moment(block, slots)
+    return _served_moment(reason, block, slots, inputs, baseline_moments)
+
+
 def _ups_reasons(slots: List[_PlannedSlot], inputs: PlannerInputs) -> Dict[int, str]:
     """Why each UPS slot is in the plan."""
     floor_kwh = inputs.planning_min_kwh
@@ -883,14 +905,15 @@ def _ups_reasons(slots: List[_PlannedSlot], inputs: PlannerInputs) -> Dict[int, 
         lowest_later_soc[i] = min(lowest_later_soc[i + 1], slots[i + 1].soc_after_kwh)
 
     reasons = {
-        i: _ups_slot_reason(
+        i: REASON_EV_ON_BACKUP
+        if _ups_required(inputs, i)
+        else _ups_slot_reason(
             i,
             slots[i],
             without_floor,
             without_switch_cost,
             floor_kwh,
             lowest_later_soc[i],
-            required=_ups_required(inputs, i),
         )
         for i in sorted(_ups_slots(slots))
     }
@@ -919,11 +942,7 @@ def _ups_decisions(
 
     decisions: List[Decision] = []
     for reason, block in blocks:
-        moment = (
-            _reserve_moment(block, slots, inputs.reserve_kwh or [])
-            if reason == REASON_OUTAGE_RESERVE
-            else _served_moment(reason, block, slots, inputs, baseline_moments)
-        )
+        moment = _block_moment(reason, block, slots, inputs, baseline_moments)
         first_slot, last_slot = slots[block[0]], slots[block[-1]]
         extra_cost = first_slot.home1_extra_cost_czk
         decisions.append(

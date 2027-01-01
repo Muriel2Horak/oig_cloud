@@ -47,13 +47,17 @@ async def async_added_to_hass(sensor) -> None:
     _schedule_forecast_refresh(sensor)
     _subscribe_profiles(sensor)
     _subscribe_live_load(sensor)
+    _maybe_start_energy_telemetry(sensor)
+    _schedule_initial_refresh(sensor)
+    _schedule_aggregations(sensor)
+
+
+def _maybe_start_energy_telemetry(sensor) -> None:
     if share_energy_data(sensor):
         # Store and broker work: never hold up setup (start-up performance rule).
         _create_background_task(
             sensor, _async_start_energy_telemetry(sensor), "oig_cloud_energy_telemetry"
         )
-    _schedule_initial_refresh(sensor)
-    _schedule_aggregations(sensor)
 
 
 def _ensure_storage_helpers(sensor) -> None:

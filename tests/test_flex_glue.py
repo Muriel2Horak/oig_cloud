@@ -167,7 +167,8 @@ def test_run_planner_hands_the_battery_reduced_solar_and_ups_blocks(monkeypatch)
     flex = FlexPlan(ev_plan=None, solar_for_battery=[0.5, 1.0, 0.0], ups_allowed=[False, True, True])
 
     forecast_update_module._run_planner(
-        sensor, _spot(3), [], [0.25] * 3, [1.0, 1.0, 0.0], 5.0, 15.36, FLOOR, flex_plan=flex
+        sensor, _spot(3), [], [0.25] * 3, [1.0, 1.0, 0.0], 5.0, 15.36, FLOOR,
+        run=forecast_update_module.PlannerRun(flex_plan=flex),
     )
 
     assert captured[0].solar_forecast == [0.5, 1.0, 0.0]
@@ -185,7 +186,8 @@ def test_run_planner_without_blocks_passes_no_permissions(monkeypatch):
     flex = FlexPlan(ev_plan=None, solar_for_battery=[1.0, 1.0], ups_allowed=[True, True])
 
     forecast_update_module._run_planner(
-        sensor, _spot(2), [], [0.25] * 2, [1.0, 1.0], 5.0, 15.36, FLOOR, flex_plan=flex
+        sensor, _spot(2), [], [0.25] * 2, [1.0, 1.0], 5.0, 15.36, FLOOR,
+        run=forecast_update_module.PlannerRun(flex_plan=flex),
     )
 
     assert captured[0].ups_allowed is None
@@ -206,12 +208,16 @@ def test_non_backup_boiler_adds_only_its_battery_heat_to_the_battery_load():
     slot = SimpleNamespace(start=T0, grid_kwh=0.75, battery_kwh=0.25)
     runtime = SimpleNamespace(last_plan_result=SimpleNamespace(slots=[slot]))
     sensor = _sensor(boiler_runtimes={"k": runtime})
+    backup_sensor = _sensor(
+        options={"boiler_on_backup_circuit": True}, boiler_runtimes={"k": runtime}
+    )
 
-    with_grid = forecast_update_module._read_boiler_grid_load_overlay(sensor)
-    without = forecast_update_module._read_boiler_grid_load_overlay(sensor, include_grid=False)
+    with_grid = forecast_update_module._read_boiler_grid_load_overlay(backup_sensor)
+    without = forecast_update_module._read_boiler_grid_load_overlay(sensor)
 
     assert list(with_grid.values()) == [pytest.approx(1.0)]
     assert list(without.values()) == [pytest.approx(0.25)]
+    assert flex_glue.boiler_on_backup(backup_sensor) is True
     assert flex_glue.boiler_on_backup(sensor) is False
 
 

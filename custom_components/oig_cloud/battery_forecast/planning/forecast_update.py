@@ -911,9 +911,14 @@ async def _maybe_apply_consumption_boost(
         adaptive_helper.apply_consumption_boost_to_forecast(load_forecast, recent_ratio)
 
 
-def _read_boiler_grid_load_overlay(
-    sensor: Any, include_grid: bool = True
-) -> dict[datetime, float]:
+def _planned_boiler_load_kwh(slot: Any, include_grid: bool) -> float:
+    # Include grid_kwh + battery_kwh; exclude pv_kwh.
+    grid_kwh = getattr(slot, "grid_kwh", 0.0) if include_grid else 0.0
+    battery_kwh = getattr(slot, "battery_kwh", 0.0)
+    return (grid_kwh or 0.0) + (battery_kwh or 0.0)
+
+
+def _read_boiler_grid_load_overlay(sensor: Any) -> dict[datetime, float]:
     """Return {slot_start: boiler_load_kwh} from the boiler runtime's last plan.
 
     Reads boiler runtime via hass.data boundary (same pattern as F1 battery→boiler
@@ -936,10 +941,11 @@ def _read_boiler_grid_load_overlay(
     causing modest over-charging (self-limiting at battery max capacity).
     Accepted trade-off per R6 design.
 
-    ``include_grid=False`` is for a boiler on the non-backup circuit: the
+    For a boiler on the non-backup circuit (``boiler_on_backup`` off) the
     battery never feeds it, so only the Home 5 battery heat is a battery load;
     its grid heat goes to the breaker (planning.flex_loads) instead.
     """
+    include_grid = boiler_on_backup(sensor)
     try:
         hass = getattr(sensor, "hass", None) or getattr(sensor, "_hass", None)
         if hass is None:
@@ -965,10 +971,7 @@ def _read_boiler_grid_load_overlay(
             if plan_result is None:
                 continue
             for slot in getattr(plan_result, "slots", []):
-                # Include grid_kwh + battery_kwh; exclude pv_kwh.
-                grid_kwh = getattr(slot, "grid_kwh", 0.0) if include_grid else 0.0
-                battery_kwh = getattr(slot, "battery_kwh", 0.0)
-                load_kwh = (grid_kwh or 0.0) + (battery_kwh or 0.0)
+                load_kwh = _planned_boiler_load_kwh(slot, include_grid)
                 if load_kwh <= 0.0:
                     continue
                 slot_start = slot.start
@@ -990,7 +993,6 @@ def _apply_boiler_grid_load_overlay(
     sensor: Any,
     spot_prices: list[dict[str, Any]],
     load_forecast: list[float],
-    include_grid: bool = True,
 ) -> None:
     """Add boiler planned grid-heating kWh into the load forecast in place.
 
@@ -998,7 +1000,7 @@ def _apply_boiler_grid_load_overlay(
     both sides to tz-aware local datetimes.  Unmatched slots are silently
     ignored (they may be outside the planning horizon).
     """
-    overlay = _read_boiler_grid_load_overlay(sensor, include_grid=include_grid)
+    overlay = _read_boiler_grid_load_overlay(sensor)
     if not overlay:
         return
 
@@ -1470,6 +1472,15 @@ def _keep_ups_blocks(
     return result
 
 
+@dataclass(frozen=True)
+class PlannerRun:
+    """What identifies one planner run, and the car and boiler plan it has to respect."""
+
+    run_id: str | None = None
+    correlation_id: str | None = None
+    flex_plan: Optional[FlexPlan] = None
+
+
 def _run_planner(
     sensor: Any,
     spot_prices: list[dict[str, Any]],
@@ -1480,10 +1491,9 @@ def _run_planner(
     max_capacity: float,
     box_floor: BoxFloorSnapshot,
     *,
-    run_id: str | None = None,
-    correlation_id: str | None = None,
-    flex_plan: Optional[FlexPlan] = None,
+    run: PlannerRun = PlannerRun(),
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
+    run_id, correlation_id, flex_plan = run.run_id, run.correlation_id, run.flex_plan
     try:
         max_intervals = _planner_max_intervals(spot_prices)
         if len(spot_prices) > max_intervals:
@@ -2117,6 +2127,23 @@ def _should_defer_for_load_data(
     return False
 
 
+async def _with_price_forecast(
+    sensor: Any, spot_prices: list[dict[str, Any]], export_prices: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Forecast beyond the published prices: scored in shadow, used in "on"."""
+    try:
+        spot_prices, export_prices = await async_apply_price_forecast(
+            sensor, spot_prices, export_prices
+        )
+    except Exception as err:  # the forecast never stops the plan
+        _LOGGER.warning(
+            "[OIG_CLOUD_WARNING][component=planner][corr=na][run=na] "
+            "Price forecast skipped: %s",
+            err,
+        )
+    return spot_prices, export_prices
+
+
 async def _prepare_forecast_inputs(sensor: Any, bucket_start: datetime) -> Optional[
     tuple[
         float,
@@ -2159,17 +2186,7 @@ async def _prepare_forecast_inputs(sensor: Any, bucket_start: datetime) -> Optio
 
     current_interval_naive = bucket_start.replace(tzinfo=None)
     spot_prices, export_prices = await _fetch_prices(sensor, current_interval_naive)
-    try:
-        # Forecast beyond the published prices: scored in shadow, used in "on".
-        spot_prices, export_prices = await async_apply_price_forecast(
-            sensor, spot_prices, export_prices
-        )
-    except Exception as err:  # the forecast never stops the plan
-        _LOGGER.warning(
-            "[OIG_CLOUD_WARNING][component=planner][corr=na][run=na] "
-            "Price forecast skipped: %s",
-            err,
-        )
+    spot_prices, export_prices = await _with_price_forecast(sensor, spot_prices, export_prices)
 
     solar_forecast = sensor._get_solar_forecast()
 
@@ -2192,9 +2209,7 @@ async def _prepare_forecast_inputs(sensor: Any, bucket_start: datetime) -> Optio
     # Overflow-sourced heating is excluded: it consumes PV surplus, not grid
     # load, and the battery sim already models export; adding it would double-
     # count and artificially inflate the charging target.
-    _apply_boiler_grid_load_overlay(
-        sensor, spot_prices, load_forecast, include_grid=boiler_on_backup(sensor)
-    )
+    _apply_boiler_grid_load_overlay(sensor, spot_prices, load_forecast)
 
     return (
         current_capacity,
@@ -2230,6 +2245,57 @@ def _safe_flex(sensor: Any, **kwargs: Any) -> Optional[FlexPlan]:
             exc_info=True,
         )
         return None
+
+
+async def _plan_battery_and_flex(
+    sensor: Any,
+    spot_prices: list[dict[str, Any]],
+    export_prices: list[dict[str, Any]],
+    load_forecast: list[float],
+    solar_kwh_list: list[float],
+    *,
+    capacities: tuple[float, float, float],
+    box_floor: BoxFloorSnapshot,
+    planner_run_id: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[dict[str, Any]]]:
+    """The battery plan, with the car and boiler plan before or after it by priority."""
+    current_capacity, max_capacity, min_capacity = capacities
+    flex_kwargs = dict(
+        spot_prices=spot_prices,
+        export_prices=export_prices,
+        solar_kwh=solar_kwh_list,
+        load_kwh=load_forecast,
+        current_capacity=current_capacity,
+        max_capacity=max_capacity,
+        min_capacity=min_capacity,
+        charge_rate_kw=_flex_charge_rate_kw(sensor),
+    )
+    await async_refresh_boiler_calibration(sensor)
+    flex_options = dict(getattr(sensor._config_entry, "options", None) or {})
+    # A car on the backup output decides where the battery must be in
+    # Home UPS, so its plan comes first whatever the priority.
+    car_first = ev_on_backup(flex_options) or not battery_outranks_car(flex_options)
+    flex_plan = _safe_flex(sensor, **flex_kwargs) if car_first else None
+    timeline, mode_result, recommendations = _run_planner(
+        sensor,
+        spot_prices,
+        export_prices,
+        load_forecast,
+        solar_kwh_list,
+        current_capacity,
+        max_capacity,
+        box_floor,
+        run=PlannerRun(run_id=planner_run_id, correlation_id=planner_run_id, flex_plan=flex_plan),
+    )
+    if not car_first:
+        _safe_flex(
+            sensor,
+            **flex_kwargs,
+            battery_ups_kwh=[
+                float(point.get("grid_charge_kwh", 0.0) or 0.0) for point in timeline
+            ],
+        )
+    return timeline, mode_result, recommendations
 
 
 async def async_update(sensor: Any) -> None:  # noqa: C901
@@ -2313,43 +2379,16 @@ async def async_update(sensor: Any) -> None:  # noqa: C901
         pre_run_plan_lock_until = sensor._plan_lock_until
         pre_run_plan_lock_modes = sensor._plan_lock_modes
         pre_run_charging_metrics = getattr(sensor, "_charging_metrics", {})
-        flex_kwargs = dict(
-            spot_prices=spot_prices,
-            export_prices=export_prices,
-            solar_kwh=solar_kwh_list,
-            load_kwh=load_forecast,
-            current_capacity=current_capacity,
-            max_capacity=max_capacity,
-            min_capacity=min_capacity,
-            charge_rate_kw=_flex_charge_rate_kw(sensor),
-        )
-        await async_refresh_boiler_calibration(sensor)
-        flex_options = dict(getattr(sensor._config_entry, "options", None) or {})
-        # A car on the backup output decides where the battery must be in
-        # Home UPS, so its plan comes first whatever the priority.
-        car_first = ev_on_backup(flex_options) or not battery_outranks_car(flex_options)
-        flex_plan = _safe_flex(sensor, **flex_kwargs) if car_first else None
-        timeline, mode_result, recommendations = _run_planner(
+        timeline, mode_result, recommendations = await _plan_battery_and_flex(
             sensor,
             spot_prices,
             export_prices,
             load_forecast,
             solar_kwh_list,
-            current_capacity,
-            max_capacity,
-            box_floor,
-            run_id=planner_run_id,
-            correlation_id=planner_run_id,
-            flex_plan=flex_plan,
+            capacities=(current_capacity, max_capacity, min_capacity),
+            box_floor=box_floor,
+            planner_run_id=planner_run_id,
         )
-        if not car_first:
-            _safe_flex(
-                sensor,
-                **flex_kwargs,
-                battery_ups_kwh=[
-                    float(point.get("grid_charge_kwh", 0.0) or 0.0) for point in timeline
-                ],
-            )
 
         # Fail-closed commit gate: re-read identity only, immediately before
         # the first result side effect. A box-floor change since capture means

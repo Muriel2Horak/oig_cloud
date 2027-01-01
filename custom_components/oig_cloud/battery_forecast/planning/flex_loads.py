@@ -158,114 +158,157 @@ def _at(values: Optional[Sequence[float]], i: int) -> float:
     return max(0.0, float(values[i] or 0.0))
 
 
-def plan_flex_loads(inputs: FlexInputs) -> FlexPlan:  # noqa: C901
-    n = len(inputs.slot_starts)
-    hours = inputs.slot_minutes / 60.0
-    order = [c for c in inputs.priority if c in (CONSUMER_EV, CONSUMER_BOILER, CONSUMER_BATTERY)]
+def _consumer_order(priority: Sequence[str]) -> List[str]:
+    order = [c for c in priority if c in (CONSUMER_EV, CONSUMER_BOILER, CONSUMER_BATTERY)]
     for consumer in DEFAULT_PRIORITY:
         if consumer not in order:
             order.append(consumer)
+    return order
 
-    phases = [_Phases(inputs.limits) for _ in range(n)]
-    for i in range(n):
-        phases[i].add_symmetric(_at(inputs.backup_load_kwh, i) / hours)
 
+def _initial_surplus(inputs: FlexInputs, n: int) -> List[float]:
     if inputs.pv_battery_first:
-        surplus = [_at(inputs.surplus_after_battery_kwh, i) for i in range(n)]
-    else:
-        surplus = [
-            max(0.0, _at(inputs.solar_kwh, i) - _at(inputs.backup_load_kwh, i)) for i in range(n)
-        ]
-    pv_taken_before_battery = [0.0] * n
-    battery_seen = False
+        return [_at(inputs.surplus_after_battery_kwh, i) for i in range(n)]
+    return [
+        max(0.0, _at(inputs.solar_kwh, i) - _at(inputs.backup_load_kwh, i)) for i in range(n)
+    ]
 
-    ev_plan: Optional[EvPlan] = None
-    ev_headroom = [0.0] * n
-    boiler_pv = [0.0] * n
-    boiler_grid = [0.0] * n
-    ups_allowed = [True] * n
 
-    def take_pv(i: int, wanted: float) -> float:
-        got = min(surplus[i], max(0.0, wanted))
-        surplus[i] -= got
-        if not battery_seen and not inputs.pv_battery_first:
-            pv_taken_before_battery[i] += got
+class _Allocation:
+    """What is left of the breaker and the PV surplus while consumers take their turn.
+
+    The ``place_*`` methods run in priority order; each sees what the
+    consumers placed before it left.
+    """
+
+    def __init__(self, inputs: FlexInputs) -> None:
+        self.inputs = inputs
+        self.n = len(inputs.slot_starts)
+        self.hours = inputs.slot_minutes / 60.0
+        self.phases = [_Phases(inputs.limits) for _ in range(self.n)]
+        for i in range(self.n):
+            self.phases[i].add_symmetric(_at(inputs.backup_load_kwh, i) / self.hours)
+        self.surplus = _initial_surplus(inputs, self.n)
+        self.pv_taken_before_battery = [0.0] * self.n
+        self.battery_seen = False
+        self.ev_plan: Optional[EvPlan] = None
+        self.ev_headroom = [0.0] * self.n
+        self.boiler_pv = [0.0] * self.n
+        self.boiler_grid = [0.0] * self.n
+        self.ups_allowed = [True] * self.n
+
+    def place(self, consumer: str) -> None:
+        if consumer == CONSUMER_BATTERY:
+            self._place_battery()
+        elif consumer == CONSUMER_EV and self.inputs.ev is not None:
+            self._place_ev(self.inputs.ev)
+        elif consumer == CONSUMER_BOILER and self.inputs.boiler_electric_kwh is not None:
+            self._place_boiler(self.inputs.boiler_electric_kwh)
+
+    def _take_pv(self, i: int, wanted: float) -> float:
+        got = min(self.surplus[i], max(0.0, wanted))
+        self.surplus[i] -= got
+        if not self.battery_seen and not self.inputs.pv_battery_first:
+            self.pv_taken_before_battery[i] += got
         return got
 
-    for consumer in order:
-        if consumer == CONSUMER_BATTERY:
-            battery_seen = True
-            for i in range(n):
-                ups_kwh = None if inputs.battery_ups_kwh is None else _at(inputs.battery_ups_kwh, i)
-                if ups_kwh is None:
-                    ups_allowed[i] = phases[i].fits(inputs.battery_charge_kw)
-                    # Consumers ranked below the battery: count its charging
-                    # where it is allowed, as the plan may use it there.
-                    if ups_allowed[i]:
-                        phases[i].add_symmetric(inputs.battery_charge_kw)
-                elif ups_kwh > _EPS:
-                    phases[i].add_symmetric(ups_kwh / hours)
-        elif consumer == CONSUMER_EV and inputs.ev is not None:
-            ev = inputs.ev
-            ev_headroom = [phases[i].room_kw(ev.phases) for i in range(n)]
-            ev_plan = plan_ev_charging(
-                EvPlanInput(
-                    slot_starts=list(inputs.slot_starts),
-                    import_prices=list(inputs.import_prices),
-                    export_prices=list(inputs.export_prices),
-                    pv_surplus_kwh=list(surplus),
-                    grid_headroom_kw=ev_headroom,
-                    soc_pct=ev.soc_pct,
-                    capacity_kwh=ev.capacity_kwh,
-                    charge_limit_pct=ev.charge_limit_pct,
-                    max_power_kw=ev.max_power_kw,
-                    min_power_kw=ev.min_power_kw,
-                    need=ev.need,
-                    plugged_in=ev.plugged_in,
-                    slot_minutes=inputs.slot_minutes,
-                    target_mode=ev.target_mode,
-                )
-            )
-            for i, (grid_kwh, pv_kwh) in enumerate(
-                zip(ev_plan.grid_kwh_by_slot(), ev_plan.pv_kwh_by_slot())
-            ):
-                take_pv(i, pv_kwh)
-                if grid_kwh > _EPS:
-                    phases[i].add_symmetric(grid_kwh / hours, ev.phases)
-        elif consumer == CONSUMER_BOILER and inputs.boiler_electric_kwh is not None:
-            for i in range(n):
-                demand = _at(inputs.boiler_electric_kwh, i)
-                if demand <= _EPS:
-                    continue
-                boiler_pv[i] = take_pv(i, demand)
-                boiler_grid[i] = demand - boiler_pv[i]
-                if boiler_grid[i] > _EPS:
-                    phases[i].add_symmetric(boiler_grid[i] / hours, 1)
+    def _place_battery(self) -> None:
+        self.battery_seen = True
+        if self.inputs.battery_ups_kwh is None:
+            self._reserve_battery_charging(self.inputs.battery_charge_kw)
+        else:
+            self._add_known_ups_charging(self.inputs.battery_ups_kwh)
 
-    ups_required: List[bool] = []
-    if inputs.ev_on_backup and ev_plan is not None:
-        charged = [
-            grid + pv > _EPS
-            for grid, pv in zip(ev_plan.grid_kwh_by_slot(), ev_plan.pv_kwh_by_slot())
+    def _reserve_battery_charging(self, charge_kw: float) -> None:
+        for i in range(self.n):
+            self.ups_allowed[i] = self.phases[i].fits(charge_kw)
+            # Consumers ranked below the battery: count its charging
+            # where it is allowed, as the plan may use it there.
+            if self.ups_allowed[i]:
+                self.phases[i].add_symmetric(charge_kw)
+
+    def _add_known_ups_charging(self, battery_ups_kwh: Sequence[float]) -> None:
+        for i in range(self.n):
+            ups_kwh = _at(battery_ups_kwh, i)
+            if ups_kwh > _EPS:
+                self.phases[i].add_symmetric(ups_kwh / self.hours)
+
+    def _place_ev(self, ev: EvRequest) -> None:
+        inputs = self.inputs
+        self.ev_headroom = [self.phases[i].room_kw(ev.phases) for i in range(self.n)]
+        self.ev_plan = plan_ev_charging(
+            EvPlanInput(
+                slot_starts=list(inputs.slot_starts),
+                import_prices=list(inputs.import_prices),
+                export_prices=list(inputs.export_prices),
+                pv_surplus_kwh=list(self.surplus),
+                grid_headroom_kw=self.ev_headroom,
+                soc_pct=ev.soc_pct,
+                capacity_kwh=ev.capacity_kwh,
+                charge_limit_pct=ev.charge_limit_pct,
+                max_power_kw=ev.max_power_kw,
+                min_power_kw=ev.min_power_kw,
+                need=ev.need,
+                plugged_in=ev.plugged_in,
+                slot_minutes=inputs.slot_minutes,
+                target_mode=ev.target_mode,
+            )
+        )
+        for i, (grid_kwh, pv_kwh) in enumerate(
+            zip(self.ev_plan.grid_kwh_by_slot(), self.ev_plan.pv_kwh_by_slot())
+        ):
+            self._take_pv(i, pv_kwh)
+            if grid_kwh > _EPS:
+                self.phases[i].add_symmetric(grid_kwh / self.hours, ev.phases)
+
+    def _place_boiler(self, electric_kwh: Sequence[float]) -> None:
+        for i in range(self.n):
+            demand = _at(electric_kwh, i)
+            if demand <= _EPS:
+                continue
+            self.boiler_pv[i] = self._take_pv(i, demand)
+            self.boiler_grid[i] = demand - self.boiler_pv[i]
+            if self.boiler_grid[i] > _EPS:
+                self.phases[i].add_symmetric(self.boiler_grid[i] / self.hours, 1)
+
+    def solar_for_battery(self) -> List[float]:
+        solar = self.inputs.solar_kwh
+        return [
+            max(0.0, float(solar[i]) - self.pv_taken_before_battery[i]) if i < len(solar) else 0.0
+            for i in range(self.n)
         ]
-        ups_required = [i < len(charged) and charged[i] for i in range(n)]
+
+
+def _ups_required_slots(inputs: FlexInputs, ev_plan: Optional[EvPlan], n: int) -> List[bool]:
+    """Slots the car charges in on the backup output; empty when it is not there."""
+    if not inputs.ev_on_backup or ev_plan is None:
+        return []
+    charged = [
+        grid + pv > _EPS
+        for grid, pv in zip(ev_plan.grid_kwh_by_slot(), ev_plan.pv_kwh_by_slot())
+    ]
+    return [i < len(charged) and charged[i] for i in range(n)]
+
+
+def plan_flex_loads(inputs: FlexInputs) -> FlexPlan:
+    alloc = _Allocation(inputs)
+    for consumer in _consumer_order(inputs.priority):
+        alloc.place(consumer)
+
+    ups_allowed = alloc.ups_allowed
+    ups_required = _ups_required_slots(inputs, alloc.ev_plan, alloc.n)
+    if ups_required:
         # The car's slots are Home UPS whatever the breaker says about the
         # battery's charging there: the box lowers that charge current to fit.
         ups_allowed = [allowed or required for allowed, required in zip(ups_allowed, ups_required)]
 
-    solar_for_battery = [
-        max(0.0, float(inputs.solar_kwh[i]) - pv_taken_before_battery[i])
-        if i < len(inputs.solar_kwh)
-        else 0.0
-        for i in range(n)
-    ]
     return FlexPlan(
-        ev_plan=ev_plan,
-        solar_for_battery=solar_for_battery,
+        ev_plan=alloc.ev_plan,
+        solar_for_battery=alloc.solar_for_battery(),
         ups_allowed=ups_allowed,
-        ev_headroom_kw=ev_headroom,
-        boiler_pv_kwh=boiler_pv,
-        boiler_grid_kwh=boiler_grid,
-        overloaded_slots=[i for i in range(n) if phases[i].overloaded()],
+        ev_headroom_kw=alloc.ev_headroom,
+        boiler_pv_kwh=alloc.boiler_pv,
+        boiler_grid_kwh=alloc.boiler_grid,
+        overloaded_slots=[i for i in range(alloc.n) if alloc.phases[i].overloaded()],
         ups_required=ups_required,
     )

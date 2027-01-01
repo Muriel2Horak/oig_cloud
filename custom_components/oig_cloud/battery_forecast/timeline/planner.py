@@ -265,7 +265,6 @@ def build_planner_timeline(
     efficiency: float,
     home_charge_rate_kw: float,
     log_rate_limited: Optional[Any] = None,
-    solar_reduction_kwh: Optional[List[float]] = None,
 ) -> List[Dict[str, Any]]:
     """Build timeline in legacy format from planner modes (no battery actions)."""
     return build_action_timeline(
@@ -280,7 +279,6 @@ def build_planner_timeline(
         efficiency=efficiency,
         home_charge_rate_kw=home_charge_rate_kw,
         log_rate_limited=log_rate_limited,
-        solar_reduction_kwh=solar_reduction_kwh,
     )
 
 

@@ -705,7 +705,11 @@ def test_r6_overlay_includes_both_grid_and_battery():
     hass = SimpleNamespace(
         data={DOMAIN: {"e1": {KEY_BOILER_RUNTIMES: {"box1": runtime}}}}
     )
-    sensor = SimpleNamespace(hass=hass, _hass=hass)
+    sensor = SimpleNamespace(
+        hass=hass,
+        _hass=hass,
+        _config_entry=SimpleNamespace(options={"boiler_on_backup_circuit": True}),
+    )
     overlay = _read_boiler_grid_load_overlay(sensor)
     assert len(overlay) == 2  # two distinct timestamps
     values = list(overlay.values())
