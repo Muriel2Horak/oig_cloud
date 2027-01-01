@@ -15,7 +15,7 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 ROLE_SOC = "ev_soc_entity"
 ROLE_PLUGGED = "ev_plugged_entity"
@@ -102,168 +102,236 @@ class Candidate:
         }
 
 
+def _unit(e: EntityInfo) -> str:
+    return str(e.attributes.get("unit_of_measurement") or "")
+
+
+def _device_points(e: EntityInfo) -> Tuple[int, int]:
+    """How much one entity says its device is a car, and a charger."""
+    cls = e.attributes.get("device_class")
+    text = e.text + "_" + e.device_text
+    car = charger = 0
+    if e.domain == "binary_sensor" and cls == "plug":
+        car += 2
+    if cls == "distance" or _has(text, ("range", "dojezd", "odometer", "najeto")):
+        car += 2
+    if e.domain in ("lock", "device_tracker") and _has(text, _CAR):
+        car += 1
+    if e.domain == "climate" and _has(e.device_text, _CAR):
+        car += 1
+    if e.domain == "number" and _unit(e) == "A" and _has(text, _CURRENT):
+        charger += 2
+    if _has(e.device_text, _CHARGER):
+        charger += 3
+    return car, charger
+
+
 def _device_kinds(entities: Sequence[EntityInfo]) -> Dict[str, str]:
     """``car`` / ``charger`` per device id, from what the device's entities are."""
-    car: Dict[str, float] = {}
-    charger: Dict[str, float] = {}
+    points: Dict[str, Tuple[int, int]] = {}
     for e in entities:
         if not e.device_id:
             continue
-        cls = e.attributes.get("device_class")
-        unit = str(e.attributes.get("unit_of_measurement") or "")
-        text = e.text + "_" + e.device_text
-        if e.domain == "binary_sensor" and cls == "plug":
-            car[e.device_id] = car.get(e.device_id, 0) + 2
-        if cls == "distance" or _has(text, ("range", "dojezd", "odometer", "najeto")):
-            car[e.device_id] = car.get(e.device_id, 0) + 2
-        if e.domain in ("lock", "device_tracker") and _has(text, _CAR):
-            car[e.device_id] = car.get(e.device_id, 0) + 1
-        if e.domain == "climate" and _has(e.device_text, _CAR):
-            car[e.device_id] = car.get(e.device_id, 0) + 1
-        if e.domain == "number" and unit == "A" and _has(text, _CURRENT):
-            charger[e.device_id] = charger.get(e.device_id, 0) + 2
-        if _has(e.device_text, _CHARGER):
-            charger[e.device_id] = charger.get(e.device_id, 0) + 3
-    kinds: Dict[str, str] = {}
-    for device in set(car) | set(charger):
-        kinds[device] = "car" if car.get(device, 0) > charger.get(device, 0) else "charger"
-    return kinds
+        car, charger = _device_points(e)
+        car_before, charger_before = points.get(e.device_id, (0, 0))
+        points[e.device_id] = (car_before + car, charger_before + charger)
+    return {
+        device: "car" if car > charger else "charger"
+        for device, (car, charger) in points.items()
+        if car or charger  # a device nothing speaks for is neither
+    }
+
+
+@dataclass
+class _Rating:
+    """Points of one entity for one role, with the reasons shown to the user."""
+
+    points: float = 0.0
+    reasons: List[str] = field(default_factory=list)
+
+    def add(self, points: float, reason: str) -> None:
+        self.points += points
+        self.reasons.append(reason)
+
+
+# One rater per role: the rating, or None when the entity cannot have the role.
+
+
+def _rate_soc(e: EntityInfo, kind: Optional[str]) -> Optional[_Rating]:
+    text = e.text
+    if e.domain != "sensor" or _unit(e) != "%":
+        return None
+    value = _float(e.state)
+    if value is not None and not 0 <= value <= 100:
+        return None
+    if _has(text, _LIMIT) or _has(text, ("fuel", "palivo", "tank")):
+        return None
+    rating = _Rating()
+    if e.attributes.get("device_class") == "battery":
+        rating.add(3, "class_battery")
+    if _has(text, _SOC):
+        rating.add(2, "name_soc")
+    if kind == "car":
+        rating.add(4, "device_car")
+    elif kind == "charger":
+        rating.add(1, "device_charger")
+    return rating
+
+
+def _rate_plugged(e: EntityInfo, kind: Optional[str]) -> Optional[_Rating]:
+    if e.domain != "binary_sensor":
+        return None
+    rating = _Rating()
+    if e.attributes.get("device_class") == "plug":
+        rating.add(4, "class_plug")
+    if _has(e.text, _PLUG):
+        rating.add(2, "name_plug")
+    if kind == "car":
+        rating.add(2, "device_car")
+    elif kind == "charger":
+        rating.add(2, "device_charger")
+    return rating
+
+
+def _rate_limit(e: EntityInfo, kind: Optional[str]) -> Optional[_Rating]:
+    if e.domain != "number":
+        return None
+    high = _float(e.attributes.get("max"))
+    if _unit(e) != "%" or (high is not None and high > 100):
+        return None
+    rating = _Rating()
+    if _has(e.text, _LIMIT) or _has(e.text, _CHARGE):
+        rating.add(3, "name_limit")
+    if e.attributes.get("device_class") == "battery":
+        rating.add(1, "class_battery")
+    if kind == "car":
+        rating.add(3, "device_car")
+    return rating
+
+
+def _rate_power(e: EntityInfo, kind: Optional[str]) -> Optional[_Rating]:
+    text = e.text
+    if e.domain != "sensor" or _unit(e) not in ("kW", "W"):
+        return None
+    rating = _Rating()
+    if e.attributes.get("device_class") == "power":
+        rating.add(1, "class_power")
+    if _has(text, _CHARGE):
+        rating.add(2, "name_power")
+    if kind == "charger":
+        rating.add(4, "device_charger")
+    elif kind == "car":
+        rating.add(2, "device_car")
+    if _has(text, ("max", "available", "dostup", "offered")):
+        rating.points -= 3
+    if _has(text, ("export", "discharg", "vybit")):
+        rating.points -= 2
+    return rating
+
+
+def _rate_switch(e: EntityInfo, kind: Optional[str]) -> Optional[_Rating]:
+    text = e.text
+    if e.domain not in ("switch", "input_boolean"):
+        return None
+    if not _has(text, _CHARGE) and not _has(text, _PAUSE):
+        return None
+    if _has(text, ("unlock", "odemkn", "reduced", "snizen", "lock", "timer", "casov", "schedule",
+                   "pre_release", "beta", "update")):
+        return None
+    rating = _Rating()
+    if _has(text, _CHARGE):
+        rating.add(2, "name_charging")
+    if _has(text, _PAUSE):
+        rating.add(2, "name_pause")
+    if _has(text, ("availab", "dostupn")):
+        rating.points -= 1.5  # takes the whole charger out of service, not just the charge
+    if kind == "charger":
+        rating.add(4, "device_charger_fast")
+    elif kind == "car":
+        rating.add(2, "device_car_cloud")
+    return rating
+
+
+def _rate_current(e: EntityInfo, kind: Optional[str]) -> Optional[_Rating]:
+    text = e.text
+    if e.domain != "number" or _unit(e) != "A":
+        return None
+    high = _float(e.attributes.get("max"))
+    if high is not None and not 6 <= high <= 80:
+        return None
+    if _has(text, ("icp", "breaker", "jistic", "main", "household")):
+        return None
+    rating = _Rating()
+    if _has(text, _CURRENT) or _has(text, _CHARGE):
+        rating.add(2, "name_current")
+    if kind == "charger":
+        rating.add(4, "device_charger")
+    return rating
+
+
+def _rate_climate(e: EntityInfo, kind: Optional[str]) -> Optional[_Rating]:
+    if e.domain != "climate":
+        return None
+    rating = _Rating()
+    if kind == "car":
+        rating.add(5, "device_car")
+    elif _has(e.text, _CAR) or _has(e.device_text, _CAR):
+        rating.add(2, "name_car")
+    else:
+        return None
+    return rating
+
+
+def _rate_window(e: EntityInfo, kind: Optional[str]) -> Optional[_Rating]:
+    if e.domain != "switch" or not _has(e.text, _WINDOW):
+        return None
+    rating = _Rating()
+    rating.add(3, "name_window")
+    if kind == "car":
+        rating.add(3, "device_car")
+    return rating
+
+
+def _rate_outside(e: EntityInfo, kind: Optional[str]) -> Optional[_Rating]:
+    rating = _Rating()
+    if e.domain == "weather":
+        if _float(e.attributes.get("temperature")) is None:
+            return None
+        rating.add(2, "weather_temperature")
+        return rating
+    if e.domain != "sensor" or e.attributes.get("device_class") != "temperature":
+        return None
+    if not _has(e.text, _OUTSIDE):
+        return None
+    rating.add(4, "outdoor_temperature")
+    if kind == "car":
+        rating.points -= 1  # the car's own reading is warm in a garage
+    return rating
+
+
+_RATERS: Dict[str, Callable[[EntityInfo, Optional[str]], Optional[_Rating]]] = {
+    ROLE_SOC: _rate_soc,
+    ROLE_PLUGGED: _rate_plugged,
+    ROLE_LIMIT: _rate_limit,
+    ROLE_POWER: _rate_power,
+    ROLE_SWITCH: _rate_switch,
+    ROLE_CURRENT: _rate_current,
+    ROLE_CLIMATE: _rate_climate,
+    ROLE_WINDOW: _rate_window,
+    ROLE_OUTSIDE: _rate_outside,
+}
 
 
 def _score(role: str, e: EntityInfo, kind: Optional[str]) -> Optional[Candidate]:
-    attrs = e.attributes
-    cls = attrs.get("device_class")
-    unit = str(attrs.get("unit_of_measurement") or "")
-    text = e.text
-    reasons: List[str] = []
-    score = 0.0
-
-    def add(points: float, reason: str) -> None:
-        nonlocal score
-        score += points
-        reasons.append(reason)
-
-    if role == ROLE_SOC:
-        if e.domain != "sensor" or unit != "%":
-            return None
-        value = _float(e.state)
-        if value is not None and not 0 <= value <= 100:
-            return None
-        if cls == "battery":
-            add(3, "class_battery")
-        if _has(text, _SOC):
-            add(2, "name_soc")
-        if _has(text, _LIMIT) or _has(text, ("fuel", "palivo", "tank")):
-            return None
-        if kind == "car":
-            add(4, "device_car")
-        elif kind == "charger":
-            add(1, "device_charger")
-    elif role == ROLE_PLUGGED:
-        if e.domain != "binary_sensor":
-            return None
-        if cls == "plug":
-            add(4, "class_plug")
-        if _has(text, _PLUG):
-            add(2, "name_plug")
-        if kind == "car":
-            add(2, "device_car")
-        elif kind == "charger":
-            add(2, "device_charger")
-    elif role == ROLE_LIMIT:
-        if e.domain != "number":
-            return None
-        high = _float(attrs.get("max"))
-        if unit != "%" or (high is not None and high > 100):
-            return None
-        if _has(text, _LIMIT) or _has(text, _CHARGE):
-            add(3, "name_limit")
-        if cls == "battery":
-            add(1, "class_battery")
-        if kind == "car":
-            add(3, "device_car")
-    elif role == ROLE_POWER:
-        if e.domain != "sensor" or unit not in ("kW", "W"):
-            return None
-        if cls == "power":
-            add(1, "class_power")
-        if _has(text, _CHARGE):
-            add(2, "name_power")
-        if kind == "charger":
-            add(4, "device_charger")
-        elif kind == "car":
-            add(2, "device_car")
-        if _has(text, ("max", "available", "dostup", "offered")):
-            score -= 3
-        if _has(text, ("export", "discharg", "vybit")):
-            score -= 2
-    elif role == ROLE_SWITCH:
-        if e.domain not in ("switch", "input_boolean"):
-            return None
-        if not _has(text, _CHARGE) and not _has(text, _PAUSE):
-            return None
-        if _has(text, _CHARGE):
-            add(2, "name_charging")
-        if _has(text, _PAUSE):
-            add(2, "name_pause")
-        if _has(text, ("unlock", "odemkn", "reduced", "snizen", "lock", "timer", "casov", "schedule",
-                       "pre_release", "beta", "update")):
-            return None
-        if _has(text, ("availab", "dostupn")):
-            score -= 1.5  # takes the whole charger out of service, not just the charge
-        if kind == "charger":
-            add(4, "device_charger_fast")
-        elif kind == "car":
-            add(2, "device_car_cloud")
-    elif role == ROLE_CURRENT:
-        if e.domain != "number" or unit != "A":
-            return None
-        high = _float(attrs.get("max"))
-        if high is not None and not 6 <= high <= 80:
-            return None
-        if _has(text, _CURRENT) or _has(text, _CHARGE):
-            add(2, "name_current")
-        if _has(text, ("icp", "breaker", "jistic", "main", "household")):
-            return None
-        if kind == "charger":
-            add(4, "device_charger")
-    elif role == ROLE_CLIMATE:
-        if e.domain != "climate":
-            return None
-        if kind == "car":
-            add(5, "device_car")
-        elif _has(text, _CAR) or _has(e.device_text, _CAR):
-            add(2, "name_car")
-        else:
-            return None
-    elif role == ROLE_WINDOW:
-        if e.domain != "switch" or not _has(text, _WINDOW):
-            return None
-        add(3, "name_window")
-        if kind == "car":
-            add(3, "device_car")
-    elif role == ROLE_OUTSIDE:
-        if e.domain == "weather":
-            if _float(attrs.get("temperature")) is None:
-                return None
-            add(2, "weather_temperature")
-        elif e.domain == "sensor" and cls == "temperature":
-            if not _has(text, _OUTSIDE):
-                return None
-            add(4, "outdoor_temperature")
-            if kind == "car":
-                score -= 1  # the car's own reading is warm in a garage
-        else:
-            return None
-    else:
+    rater = _RATERS.get(role)
+    rating = rater(e, kind) if rater is not None else None
+    if rating is None:
         return None
-
     if str(e.state) in ("unavailable", "unknown") and role not in (ROLE_CLIMATE,):
-        score -= 2
-        reasons.append("unavailable")
-    if score <= 0:
+        rating.add(-2, "unavailable")
+    if rating.points <= 0:
         return None
-    return Candidate(e.entity_id, e.name or e.entity_id, e.device_name, score, reasons)
+    return Candidate(e.entity_id, e.name or e.entity_id, e.device_name, rating.points, rating.reasons)
 
 
 def discover(

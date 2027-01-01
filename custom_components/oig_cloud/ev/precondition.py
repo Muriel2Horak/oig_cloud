@@ -35,6 +35,21 @@ class PreconditionDecision:
         }
 
 
+def _rule_refusal(
+    when: str, cold_c: float, outside_c: Optional[float]
+) -> Optional[str]:
+    """Why the general rule does not want heating, None when it does."""
+    if when == WHEN_ALWAYS:
+        return None
+    if when != WHEN_COLD:  # off, calendar (only marked days) or an unknown rule
+        return "not_wanted"
+    if outside_c is None:
+        return "no_temperature"
+    if outside_c >= cold_c:
+        return "warm"
+    return None
+
+
 def decide_precondition(
     day: Optional[EvDay],
     now: datetime,
@@ -54,15 +69,9 @@ def decide_precondition(
     if day.precondition is False:
         return PreconditionDecision(False, "day_off", starts_at)
     if day.precondition is not True:
-        if when == WHEN_OFF or when == WHEN_CALENDAR:
-            return PreconditionDecision(False, "not_wanted", starts_at)
-        if when == WHEN_COLD:
-            if outside_c is None:
-                return PreconditionDecision(False, "no_temperature", starts_at)
-            if outside_c >= cold_c:
-                return PreconditionDecision(False, "warm", starts_at)
-        elif when != WHEN_ALWAYS:
-            return PreconditionDecision(False, "not_wanted", starts_at)
+        refusal = _rule_refusal(when, cold_c, outside_c)
+        if refusal is not None:
+            return PreconditionDecision(False, refusal, starts_at)
     if plugged_only and not plugged:
         return PreconditionDecision(False, "unplugged", starts_at)
     if already_done_for == day.departure:

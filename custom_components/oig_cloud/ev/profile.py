@@ -98,6 +98,20 @@ def _percentile(values: Sequence[float], p: float) -> float:
     return ordered[low] + (position - low) * (ordered[high] - ordered[low])
 
 
+def _drive_drop(
+    previous: Optional[HourlySoc], row: HourlySoc, charging: Set[datetime]
+) -> Optional[float]:
+    """SoC used in a drive hour, None when the hour was not a drive."""
+    if (
+        previous is None
+        or row.start - previous.start != timedelta(hours=1)
+        or row.start in charging
+    ):
+        return None
+    drop = previous.min_pct - row.min_pct
+    return drop if drop >= MIN_DRIVE_DROP_PCT else None
+
+
 def build_ev_profile(
     rows: Iterable[HourlySoc],
     *,
@@ -115,15 +129,10 @@ def build_ev_profile(
         day = row.start.date()
         row_count[day] = row_count.get(day, 0) + 1
         use.setdefault(day, 0.0)
-        if (
-            previous is not None
-            and row.start - previous.start == timedelta(hours=1)
-            and row.start not in charging
-        ):
-            drop = previous.min_pct - row.min_pct
-            if drop >= MIN_DRIVE_DROP_PCT:
-                use[day] += drop
-                first_drive.setdefault(day, row.start.hour)
+        drop = _drive_drop(previous, row, charging)
+        if drop is not None:
+            use[day] += drop
+            first_drive.setdefault(day, row.start.hour)
         previous = row
 
     per_weekday_use: Dict[int, List[float]] = {d: [] for d in range(7)}

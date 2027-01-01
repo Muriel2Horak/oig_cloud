@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from custom_components.oig_cloud.ev.discovery import EntityInfo, discover
 
 
@@ -105,3 +107,68 @@ def test_charge_control_beats_availability_and_own_platform_is_skipped():
     assert _best(result, "ev_switch_entity") == "switch.charger_charge_control"
     assert _best(result, "ev_charger_power_entity") == "sensor.charger_power_active_import"
     assert result["roles"]["ev_plugged_entity"] == []
+
+
+# ── scores and reasons per role ────────────────────────────────────────────
+
+# Entities of device "car" and "wb" below are scored as the car's and the charger's.
+_KINDS = [
+    _e("binary_sensor.zz_range_plug", "off", "car", device_class="plug"),
+    _e("number.zz_proud", "1", "wb", unit_of_measurement="A", max=1),
+]
+_PCT = {"unit_of_measurement": "%"}
+_KW = {"unit_of_measurement": "kW"}
+_AMP = {"unit_of_measurement": "A"}
+
+
+@pytest.mark.parametrize(
+    ("role", "entity", "expected"),
+    [
+        ("ev_soc_entity", _e("sensor.x_soc", "42", "car", device_class="battery", **_PCT),
+         (9, ["class_battery", "name_soc", "device_car"])),
+        ("ev_soc_entity", _e("sensor.x_soc", "42", "wb", **_PCT), (3, ["name_soc", "device_charger"])),
+        ("ev_soc_entity", _e("sensor.x_soc", "unavailable", **_PCT), None),
+        ("ev_soc_entity", _e("sensor.x_soc", "unknown", "car", **_PCT),
+         (4, ["name_soc", "device_car", "unavailable"])),
+        ("ev_soc_entity", _e("sensor.x_soc", "142", "car", **_PCT), None),
+        ("ev_soc_entity", _e("sensor.x_target_soc", "42", "car", **_PCT), None),
+        ("ev_soc_entity", _e("sensor.x_fuel_level", "42", "car", **_PCT), None),
+        ("ev_plugged_entity", _e("binary_sensor.x_cable", "on", "wb"), (4, ["name_plug", "device_charger"])),
+        ("ev_plugged_entity", _e("binary_sensor.x_cable", "on", "car", device_class="plug"),
+         (8, ["class_plug", "name_plug", "device_car"])),
+        ("ev_plugged_entity", _e("binary_sensor.x_door", "on"), None),
+        ("ev_charge_limit_entity", _e("number.x_target", "80", "car", device_class="battery", max=100, **_PCT),
+         (7, ["name_limit", "class_battery", "device_car"])),
+        ("ev_charge_limit_entity", _e("number.x_target", "80", "car", max=200, **_PCT), None),
+        ("ev_charge_limit_entity", _e("number.x_target", "80", max="x", **_PCT), (3, ["name_limit"])),
+        ("ev_charger_power_entity", _e("sensor.x_charging", "1", "wb", device_class="power", **_KW),
+         (7, ["class_power", "name_power", "device_charger"])),
+        ("ev_charger_power_entity", _e("sensor.x_charging_max", "1", "car", device_class="power", **_KW),
+         (2, ["class_power", "name_power", "device_car"])),
+        ("ev_charger_power_entity", _e("sensor.x_discharging", "1", "wb", **_KW),
+         (4, ["name_power", "device_charger"])),
+        ("ev_switch_entity", _e("switch.x_charge_pause", "on", "wb"),
+         (8, ["name_charging", "name_pause", "device_charger_fast"])),
+        ("ev_switch_entity", _e("switch.x_charge", "on", "car"), (4, ["name_charging", "device_car_cloud"])),
+        ("ev_switch_entity", _e("input_boolean.x_charge_availability", "on"), (0.5, ["name_charging"])),
+        ("ev_switch_entity", _e("switch.x_charge_timer", "on", "wb"), None),
+        ("ev_switch_entity", _e("switch.x_light", "on", "wb"), None),
+        ("ev_current_entity", _e("number.x_proud", "16", "wb", max=16, **_AMP), (6, ["name_current", "device_charger"])),
+        ("ev_current_entity", _e("number.x_proud", "16", max=255, **_AMP), None),
+        ("ev_current_entity", _e("number.x_main_proud", "16", "wb", max=16, **_AMP), None),
+        ("ev_climate_entity", _e("climate.x", "unavailable", "car"), (5, ["device_car"])),
+        ("ev_climate_entity", _e("climate.vehicle", "off"), (2, ["name_car"])),
+        ("ev_climate_entity", _e("climate.bedroom", "off"), None),
+        ("ev_window_heating_entity", _e("switch.x_defrost", "off", "car"), (6, ["name_window", "device_car"])),
+        ("ev_window_heating_entity", _e("switch.x_window", "off"), (3, ["name_window"])),
+        ("ev_outside_temp_entity", _e("weather.x", "cloudy", temperature=7), (2, ["weather_temperature"])),
+        ("ev_outside_temp_entity", _e("weather.x", "cloudy"), None),
+        ("ev_outside_temp_entity", _e("sensor.x_outside", "7", "car", device_class="temperature"),
+         (3, ["outdoor_temperature"])),
+        ("ev_outside_temp_entity", _e("sensor.x_bedroom", "7", device_class="temperature"), None),
+        ("ev_outside_temp_entity", _e("binary_sensor.x_outside", "on"), None),
+    ],
+)
+def test_score_and_reasons(role, entity, expected):
+    found = [c for c in discover([*_KINDS, entity])["roles"][role] if c["entity_id"] == entity.entity_id]
+    assert [(c["score"], c["reasons"]) for c in found] == ([expected] if expected else [])

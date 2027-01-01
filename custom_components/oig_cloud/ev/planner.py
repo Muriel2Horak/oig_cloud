@@ -29,6 +29,7 @@ from statistics import median
 from typing import List, Optional, Sequence
 
 from ..shared.flex_scheduler import (
+    FlexSchedule,
     FlexSlot,
     OpportunisticRule,
     Requirement,
@@ -155,29 +156,104 @@ def _extended_slots(plan_input: EvPlanInput) -> tuple[list[datetime], int]:
     return starts, known
 
 
+@dataclass(frozen=True)
+class _SlotValues:
+    """Per-slot inputs, with the fallbacks for the estimated slots."""
+
+    plan_input: EvPlanInput
+    known: int
+    hours: float
+    fallback_price: float
+    fallback_headroom: float
+
+    def _at(self, values: Sequence[float], i: int, default: float) -> float:
+        return float(values[i]) if i < self.known and i < len(values) else default
+
+    def import_price(self, i: int) -> float:
+        return self._at(self.plan_input.import_prices, i, self.fallback_price)
+
+    def export_price(self, i: int) -> float:
+        return self._at(self.plan_input.export_prices, i, 0.0)
+
+    def pv_kwh(self, i: int) -> float:
+        return max(0.0, self._at(self.plan_input.pv_surplus_kwh, i, 0.0))
+
+    def headroom_kw(self, i: int) -> float:
+        return max(0.0, self._at(self.plan_input.grid_headroom_kw, i, self.fallback_headroom))
+
+    def offer(self, i: int) -> FlexSlot:
+        """What a slot before the departure can give the plugged-in car."""
+        plan_input, hours = self.plan_input, self.hours
+        pv_kwh = self.pv_kwh(i)
+        headroom_kw = self.headroom_kw(i)
+        pv_kw = pv_kwh / hours if hours > 0 else 0.0
+        if pv_kw + headroom_kw + _EPS_KWH < plan_input.min_power_kw:
+            return FlexSlot(max_kwh=0.0)
+        tranches = []
+        if pv_kwh > _EPS_KWH:
+            tranches.append(Tranche(cost_per_kwh=self.export_price(i), kwh=pv_kwh, source="pv"))
+        grid_kwh = min(headroom_kw, plan_input.max_power_kw) * hours
+        if grid_kwh > _EPS_KWH:
+            tranches.append(Tranche(cost_per_kwh=self.import_price(i), kwh=grid_kwh, source="grid"))
+        return FlexSlot(max_kwh=plan_input.max_power_kw * hours, tranches=tuple(tranches))
+
+    def planned_slot(self, i: int, start: datetime, schedule: FlexSchedule) -> EvPlanSlot:
+        sources = schedule.by_source[i]
+        pv = sources.get("pv", 0.0)
+        grid = sources.get("grid", 0.0)
+        price = self.import_price(i)
+        export = self.export_price(i)
+        energy = schedule.energy_kwh[i]
+        return EvPlanSlot(
+            start=start,
+            energy_kwh=energy,
+            pv_kwh=pv,
+            grid_kwh=grid,
+            power_kw=energy / self.hours if self.hours > 0 else 0.0,
+            import_price=price,
+            cost_czk=grid * price + pv * export,
+            estimated=i >= self.known,
+        )
+
+
+def _target_pct(plan_input: EvPlanInput, soc_pct: float, limit_pct: float) -> float:
+    if plan_input.need is None:
+        return soc_pct
+    if plan_input.target_mode == "limit":
+        return limit_pct
+    return min(limit_pct, plan_input.need.need_pct)
+
+
+def _plan_status(plugged_in: bool, needed_kwh: float, shortfall_kwh: float) -> str:
+    if not plugged_in:
+        return STATUS_UNPLUGGED
+    if needed_kwh <= _EPS_KWH:
+        return STATUS_NO_NEED
+    if shortfall_kwh > _EPS_KWH:
+        return STATUS_SHORTFALL
+    return STATUS_PLANNED
+
+
 def plan_ev_charging(plan_input: EvPlanInput) -> EvPlan:
     hours = plan_input.slot_minutes / 60.0
     starts, known = _extended_slots(plan_input)
     n = len(starts)
     known_prices = [float(p) for p in plan_input.import_prices[:known]]
-    fallback_price = median(known_prices) if known_prices else 0.0
-    fallback_headroom = (
-        median([float(h) for h in plan_input.grid_headroom_kw[:known]]) if known else 0.0
+    values = _SlotValues(
+        plan_input=plan_input,
+        known=known,
+        hours=hours,
+        fallback_price=median(known_prices) if known_prices else 0.0,
+        fallback_headroom=(
+            median([float(h) for h in plan_input.grid_headroom_kw[:known]]) if known else 0.0
+        ),
     )
-
-    def at(values: Sequence[float], i: int, default: float) -> float:
-        return float(values[i]) if i < known and i < len(values) else default
 
     capacity = max(0.0, plan_input.capacity_kwh)
     limit_pct = max(0.0, min(100.0, plan_input.charge_limit_pct))
     soc_pct = max(0.0, min(100.0, plan_input.soc_pct))
     need = plan_input.need
-    if need is None:
-        target_pct = soc_pct
-    elif plan_input.target_mode == "limit":
-        target_pct = limit_pct
-    else:
-        target_pct = min(limit_pct, need.need_pct)
+    target_pct = _target_pct(plan_input, soc_pct, limit_pct)
     needed_kwh = max(0.0, (target_pct - soc_pct) / 100.0 * capacity)
     room_kwh = max(0.0, (limit_pct - soc_pct) / 100.0 * capacity)
 
@@ -185,33 +261,8 @@ def plan_ev_charging(plan_input: EvPlanInput) -> EvPlan:
     if need is not None:
         deadline_index = sum(1 for start in starts if start < need.deadline)
 
-    flex_slots: list[FlexSlot] = []
-    for i in range(n):
-        if not plan_input.plugged_in or i >= deadline_index:
-            flex_slots.append(FlexSlot(max_kwh=0.0))
-            continue
-        pv_kwh = max(0.0, at(plan_input.pv_surplus_kwh, i, 0.0))
-        headroom_kw = max(0.0, at(plan_input.grid_headroom_kw, i, fallback_headroom))
-        pv_kw = pv_kwh / hours if hours > 0 else 0.0
-        if pv_kw + headroom_kw + _EPS_KWH < plan_input.min_power_kw:
-            flex_slots.append(FlexSlot(max_kwh=0.0))
-            continue
-        cap = plan_input.max_power_kw * hours
-        tranches = []
-        if pv_kwh > _EPS_KWH:
-            tranches.append(
-                Tranche(cost_per_kwh=at(plan_input.export_prices, i, 0.0), kwh=pv_kwh, source="pv")
-            )
-        grid_kwh = min(headroom_kw, plan_input.max_power_kw) * hours
-        if grid_kwh > _EPS_KWH:
-            tranches.append(
-                Tranche(
-                    cost_per_kwh=at(plan_input.import_prices, i, fallback_price),
-                    kwh=grid_kwh,
-                    source="grid",
-                )
-            )
-        flex_slots.append(FlexSlot(max_kwh=cap, tranches=tuple(tranches)))
+    usable = deadline_index if plan_input.plugged_in else 0
+    flex_slots = [values.offer(i) if i < usable else FlexSlot(max_kwh=0.0) for i in range(n)]
 
     cheapest_import = min(known_prices) if known_prices else 0.0
     schedule = schedule_flexible_load(
@@ -224,42 +275,15 @@ def plan_ev_charging(plan_input: EvPlanInput) -> EvPlan:
         opportunistic_max_kwh=max(0.0, room_kwh - needed_kwh),
     )
 
-    slots: list[EvPlanSlot] = []
-    for i, start in enumerate(starts):
-        sources = schedule.by_source[i]
-        pv = sources.get("pv", 0.0)
-        grid = sources.get("grid", 0.0)
-        price = at(plan_input.import_prices, i, fallback_price)
-        export = at(plan_input.export_prices, i, 0.0)
-        energy = schedule.energy_kwh[i]
-        slots.append(
-            EvPlanSlot(
-                start=start,
-                energy_kwh=energy,
-                pv_kwh=pv,
-                grid_kwh=grid,
-                power_kw=energy / hours if hours > 0 else 0.0,
-                import_price=price,
-                cost_czk=grid * price + pv * export,
-                estimated=i >= known,
-            )
-        )
+    slots = [values.planned_slot(i, start, schedule) for i, start in enumerate(starts)]
 
     planned = sum(schedule.energy_kwh)
     by_deadline = sum(schedule.energy_kwh[:deadline_index])
     shortfall = max(0.0, needed_kwh - by_deadline) if plan_input.plugged_in else needed_kwh
-    if not plan_input.plugged_in:
-        status = STATUS_UNPLUGGED
-    elif needed_kwh <= _EPS_KWH:
-        status = STATUS_NO_NEED
-    elif shortfall > _EPS_KWH:
-        status = STATUS_SHORTFALL
-    else:
-        status = STATUS_PLANNED
     next_start = next((slot.start for slot in slots if slot.energy_kwh > _EPS_KWH), None)
 
     return EvPlan(
-        status=status,
+        status=_plan_status(plan_input.plugged_in, needed_kwh, shortfall),
         slots=slots,
         target_soc_pct=target_pct,
         deadline=need.deadline if need else None,
