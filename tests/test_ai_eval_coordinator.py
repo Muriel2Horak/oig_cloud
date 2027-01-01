@@ -805,3 +805,31 @@ async def test_anomaly_detail_explains_the_power_signs(monkeypatch):
     message = ai_calls[0][1]
     assert "bat + = baterie se nabíjí" in message
     assert "grid + = odběr ze sítě" in message
+
+
+@pytest.mark.asyncio
+async def test_hourly_tick_rearms_the_timer_and_a_requested_refresh_does_not(monkeypatch):
+    from custom_components.oig_cloud.ai_eval import coordinator
+
+    armed, ticks, started = [], [], []
+    monkeypatch.setattr(coordinator, "async_track_point_in_time",
+                        lambda hass, action, when: armed.append(when) or (lambda: None))
+    monkeypatch.setattr(coordinator, "Store", lambda *_a, **_k: FakeStore())
+    monkeypatch.setattr(coordinator, "start_background",
+                        lambda hass, coro, name: started.append(asyncio.ensure_future(coro)))
+    coord = coordinator.AiEvalCoordinator(FakeHass(), FakeConfigEntry())
+
+    async def failing_tick(now):
+        ticks.append(now)
+        assert len(coord._tick_tasks) == 1     # unload can cancel it
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(coord, "_async_run_tick", failing_tick)
+
+    assert coord.request_advice() == "started"
+    await started[0]
+    assert len(ticks) == 1 and armed == []
+
+    await coord._async_on_tick(datetime.now(timezone.utc))
+    assert len(ticks) == 2 and len(armed) == 1
+    assert coord._tick_tasks == set()

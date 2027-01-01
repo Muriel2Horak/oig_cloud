@@ -1339,7 +1339,6 @@ async def _init_notification_manager(
     entry: ConfigEntry,
     coordinator: OigCloudCoordinator,
     session_manager: Any,
-    service_shield: Any,
 ) -> Any | None:
     enable_cloud_notifications = entry.options.get("enable_cloud_notifications", True)
     cloud_active = (
@@ -1753,6 +1752,25 @@ async def _wait_for_local_telemetry(
     return state
 
 
+def _wire_balancing_forecast_sensor(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: OigCloudCoordinator,
+    balancing_manager: Any,
+) -> None:
+    forecast_sensors = hass.data[DOMAIN][entry.entry_id].get("battery_forecast_sensors")
+    if not isinstance(forecast_sensors, list) or not forecast_sensors:
+        return
+    try:
+        balancing_manager.set_forecast_sensor(forecast_sensors[0])
+        balancing_manager.set_coordinator(coordinator)
+    except Exception as err:
+        _LOGGER.debug(
+            "Deferred BalancingManager forecast sensor wiring failed: %s",
+            err,
+        )
+
+
 async def _complete_entry_startup(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -1783,7 +1801,7 @@ async def _complete_entry_startup(
         await _init_mode_tracker(hass, entry, coordinator, service_shield)
 
         notification_manager = await _init_notification_manager(
-            hass, entry, coordinator, session_manager, service_shield
+            hass, entry, coordinator, session_manager
         )
         hass.data[DOMAIN][entry.entry_id]["notification_manager"] = notification_manager
 
@@ -1792,18 +1810,7 @@ async def _complete_entry_startup(
         )
         hass.data[DOMAIN][entry.entry_id]["balancing_manager"] = balancing_manager
         if balancing_manager:
-            forecast_sensors = hass.data[DOMAIN][entry.entry_id].get(
-                "battery_forecast_sensors"
-            )
-            if isinstance(forecast_sensors, list) and forecast_sensors:
-                try:
-                    balancing_manager.set_forecast_sensor(forecast_sensors[0])
-                    balancing_manager.set_coordinator(coordinator)
-                except Exception as err:
-                    _LOGGER.debug(
-                        "Deferred BalancingManager forecast sensor wiring failed: %s",
-                        err,
-                    )
+            _wire_balancing_forecast_sensor(hass, entry, coordinator, balancing_manager)
 
         data_source_controller = await _start_data_source_controller(
             hass, entry, coordinator, telemetry_store

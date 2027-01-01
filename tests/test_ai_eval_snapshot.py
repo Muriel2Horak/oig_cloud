@@ -292,3 +292,61 @@ def test_flexible_window_without_surplus_falls_back_to_buy_price():
     assert flex["od"] == "11:00"
     assert flex["zdroj"] == "síť"
     assert flex["cena_kc"] == 0.8
+
+
+def _small_timeline():
+    rows = []
+    for i in range(16):
+        t = datetime(2026, 11, 5, 14, 0) + timedelta(minutes=15 * i)
+        ups = i < 4
+        rows.append(_iv(t, "HOME UPS" if ups else "HOME I", -0.5 if t.hour == 16 else 9.0 + i / 100,
+                        6.0 + i / 4, charge=0.7 if ups else 0.0, solar=0.5 if i >= 8 else 0.0,
+                        grid_export=0.2 if i >= 8 else 0.0,
+                        decision_metrics={"home1_extra_cost_czk": 0.5} if ups else None,
+                        decision_reason="Levná elektřina" if ups else ""))
+    return rows
+
+
+EXPECTED_TEXT = [
+    "TEĎ: cas=05.11. 14:05, soc_pct=83, soc_kwh=12.7, kapacita_kwh=15.4, rezim=Home 1, nakup_kc=9.1,"
+    " prodej_kc=4.2, tarif=NT",
+    "PLÁN REŽIMŮ (od–do, režim, nabití ze sítě kWh, nákupní cena Kč/kWh, příplatek UPS proti Home 1 "
+    "Kč, SoC na konci %, důvod):",
+    "  dnes 14:00–15:00 HOME UPS 2.8 kWh 9.00–9.03 Kč +2 Kč SoC 44 % Levná elektřina",
+    "  dnes 15:00–18:00 HOME I 0 kWh -0.50–9.15 Kč +0 Kč SoC 63 %",
+    "NEJNIŽŠÍ SoC V PLÁNU: 39 % (6 kWh) dnes 14:00",
+    "HODINY (hodina, nákup Kč, prodej Kč, FVE kWh, spotřeba kWh, nabití ze sítě kWh, export do sítě "
+    "kWh, SoC %, režim, tarif):",
+    "  dnes 14 9.02 4.5 0 1 2.8 0 44 UPS NT",
+    "  dnes 15 9.05 4.53 0 1 0 0 50 H1 VT",
+    "  dnes 16 -0.5 -0.25 2 1 0 0.8 57 H1 VT",
+    "  dnes 17 9.13 4.57 2 1 0 0.8 63 H1 VT",
+    "CENOVÁ OKNA (3 h, průměr nákupní ceny): nejlevnejsi dnes 14:00–17:00 5.86 Kč (FVE 2 kWh); nejdr"
+    "azsi dnes 15:00–18:00 5.89 Kč (FVE 4 kWh)",
+    "NEJLEVNĚJŠÍ ČAS PRO PRAČKA, MYČKA, BOJLER (3 h; v hodinách s exportem stojí energie jen výkupní"
+    " cenu): dnes 15:00–18:00 4.46 Kč (přebytek FVE)",
+    "ZÁPORNÉ CENY: dnes 16",
+    "FVE PŘEDPOVĚĎ: dnes_kwh=7.7, dnes_zbyva_kwh=4.6, zitra_kwh=18.2, pozitri_kwh=4.7, zitra_spicka="
+    "12:00, stari_h=2.2, zastarala=False",
+    "SPOTŘEBA PLÁN: dnes_kwh=11.2, zitra_kwh=18.9, profil=Home office",
+    "BOJLER: horni_c=39.8, dolni_c=19.5, potrebuje_kwh=7.1, doporuceny_zdroj=FVE, aktualni_zdroj=Síť"
+    ", komfort_splnen=no, doporucene_okno=dnes 14:00–14:15, cena_okna_kc=7.35",
+    "NÁKLADY DNES: plan_kc=100.5, zatim_kc=111, odhad_konec_dne_kc=121",
+    "VÝSTRAHY ČHMÚ:",
+    "  Silné bouřky (Moderate) dnes 16:00 až dnes 22:00. Ojedinělé silné bouřky s nárazy větru až 25"
+    " m/s.",
+    "DALŠÍ SENZORY (vybral majitel): Venku=7.5 °C {\"humidity\": 80}; Wallbox=stojí",
+    "ANOMÁLIE ZA 23 H (druh×počet, naposledy): bypass×1 09:52, nerovnovaha×2 12:40",
+]
+
+
+def test_rendered_text_is_exactly_this():
+    """The whole text the model reads, every section present."""
+    extra = [{"name": "Venku", "state": "7.5", "unit": "°C", "details": {"humidity": 80}},
+             {"name": "Wallbox", "state": "stojí"}]
+    text = snap.render_snapshot(snap.build_snapshot(_inputs(timeline=_small_timeline(), extra=extra)))
+    assert text.split("\n") == EXPECTED_TEXT
+
+
+def test_rendered_text_without_any_source_is_exactly_this():
+    assert snap.render_snapshot({}) == "PLÁN REŽIMŮ: (nedostupný)\nVÝSTRAHY ČHMÚ: žádné"

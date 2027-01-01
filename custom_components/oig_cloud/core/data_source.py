@@ -423,6 +423,17 @@ def init_data_source_state(hass: HomeAssistant, entry: ConfigEntry) -> DataSourc
     return state
 
 
+def _is_own_proxy_entity(hass: HomeAssistant, entry: ConfigEntry, entity_id: str) -> bool:
+    """Whether the entity carries local telemetry of this entry's box."""
+    # If box_id isn't configured yet, fall back to proxy-reported box_id (if available).
+    box_id = _get_expected_box_id(entry) or _get_proxy_box_id(hass)
+    if box_id is None:
+        return False
+    # Use normalize_proxy_entity_id as the sole gate — it handles both the
+    # current "oig_local_" prefix and the legacy "<device_id>_" format.
+    return normalize_proxy_entity_id(entity_id, box_id) is not None
+
+
 class DataSourceController:
     """Controls effective data source mode based on local proxy health."""
 
@@ -588,20 +599,8 @@ class DataSourceController:
             self._on_proxy_result(event)
             return
 
-        expected_box_id = _get_expected_box_id(self.entry)
-
-        # Use normalize_proxy_entity_id as the sole gate — it handles both the
-        # current "oig_local_" prefix and the legacy "<device_id>_" format.
-        if expected_box_id:
-            if normalize_proxy_entity_id(entity_id, expected_box_id) is None:
-                return
-        else:
-            # If box_id isn't configured yet, fall back to proxy-reported box_id (if available).
-            proxy_box_id = _get_proxy_box_id(self.hass)
-            if proxy_box_id is None:
-                return
-            if normalize_proxy_entity_id(entity_id, proxy_box_id) is None:
-                return
+        if not _is_own_proxy_entity(self.hass, self.entry, entity_id):
+            return
 
         # Remember the latest local telemetry activity timestamp.
         try:
