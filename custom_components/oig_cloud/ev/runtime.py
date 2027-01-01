@@ -419,38 +419,27 @@ class EvRuntime:
         return self.learned_capacity_kwh
 
     # ── what the car looks like now ──────────────────────────────────────
-    def build_request(self, now: Optional[datetime] = None) -> Any:
-        """An ``EvRequest`` for the coordinator, or None when the car is unknown."""
-        from ..battery_forecast.planning.flex_loads import EvRequest
-
-        now = now or dt_util.now()
-        capacity = self.capacity_kwh()
-        if not capacity:
-            self.last_request_issue = "capacity_unknown"
-            return None
-        plugged = self._plugged()
-        self._forget_soc_on_unplug(plugged)
+    def _charge_limit(self) -> float:
+        """SoC in % the car may be charged to: its own limit and the user's target."""
         car_limit = _float_state(self.hass, self.options.get(CONF_EV_CHARGE_LIMIT_ENTITY))
-        limit = car_limit if car_limit is not None and 0 < car_limit <= 100 else float(
+        known_car_limit = car_limit is not None and 0 < car_limit <= 100
+        limit = car_limit if car_limit is not None and known_car_limit else float(
             self.options.get(CONF_EV_CHARGE_LIMIT_PCT, DEFAULT_EV_CHARGE_LIMIT_PCT)
         )
         target = self.user_target_limit()
-        if target:
-            # The user's target. The car still stops at its own limit unless
-            # the integration may write the target into the car.
-            known_car_limit = car_limit is not None and 0 < car_limit <= 100
-            limit = target if self.set_car_limit() or not known_car_limit else min(target, limit)
-        soc = self._resolve_soc(now, plugged=plugged, capacity=float(capacity), limit=limit)
-        if soc is None:
-            self.last_request_issue = "soc_unavailable"
-            self.last_plugged = plugged
-            return None
-        max_power = float(self.options.get(CONF_EV_MAX_POWER_KW, DEFAULT_EV_MAX_POWER_KW))
-        target_mode = str(self.options.get(CONF_EV_TARGET_MODE, DEFAULT_EV_TARGET_MODE))
+        if not target:
+            return limit
+        # The user's target. The car still stops at its own limit unless
+        # the integration may write the target into the car.
+        return target if self.set_car_limit() or not known_car_limit else min(target, limit)
 
-        # Unplugging ends "charge now"; a chosen time that passed ends "charge by".
-        # "Charge now" ends when the cable comes out after it was in (also
-        # across a restart: the override remembers it saw the car plugged).
+    def _current_override(self, now: datetime, plugged: bool) -> Optional[ChargeOverride]:
+        """The user's charging choice that still holds; an ended one is dropped.
+
+        Unplugging ends "charge now"; a chosen time that passed ends "charge by".
+        "Charge now" ends when the cable comes out after it was in (also
+        across a restart: the override remembers it saw the car plugged).
+        """
         override = self.charge_override
         unplugged_now = self.last_plugged is True and not plugged
         if override is not None and plugged and not override.seen_plugged:
@@ -462,6 +451,29 @@ class EvRuntime:
         ):
             self.charge_override = override = None
             start_background(self.hass, self.async_save(), name="oig_cloud_ev_store_save")
+        return override
+
+    def build_request(self, now: Optional[datetime] = None) -> Any:
+        """An ``EvRequest`` for the coordinator, or None when the car is unknown."""
+        from ..battery_forecast.planning.flex_loads import EvRequest
+
+        now = now or dt_util.now()
+        capacity = self.capacity_kwh()
+        if not capacity:
+            self.last_request_issue = "capacity_unknown"
+            return None
+        plugged = self._plugged()
+        self._forget_soc_on_unplug(plugged)
+        limit = self._charge_limit()
+        soc = self._resolve_soc(now, plugged=plugged, capacity=float(capacity), limit=limit)
+        if soc is None:
+            self.last_request_issue = "soc_unavailable"
+            self.last_plugged = plugged
+            return None
+        max_power = float(self.options.get(CONF_EV_MAX_POWER_KW, DEFAULT_EV_MAX_POWER_KW))
+        target_mode = str(self.options.get(CONF_EV_TARGET_MODE, DEFAULT_EV_TARGET_MODE))
+
+        override = self._current_override(now, plugged)
         self.last_plugged = plugged
 
         day = self.resolve_next_day(now)

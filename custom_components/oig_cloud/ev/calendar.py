@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .profile import MIN_NEED_PCT, EvProfile, NextNeed
 
@@ -97,6 +97,20 @@ class DayOverride:
             "precondition": self.precondition,
         }
 
+    @classmethod
+    def from_dict(cls, raw: Mapping[Any, Any]) -> "DayOverride":
+        """The stored choice; an unknown kind or an unreadable time is dropped."""
+        kind = raw.get("kind")
+        return cls(
+            kind=kind if kind in DAY_KINDS else None,
+            departure=_parse_time(raw.get("departure")) if raw.get("departure") else None,
+            precondition=(
+                bool(raw["precondition"])
+                if raw.get("precondition") is not None
+                else None
+            ),
+        )
+
     @property
     def empty(self) -> bool:
         return self.kind is None and self.departure is None and self.precondition is None
@@ -121,34 +135,31 @@ class EvCalendarData:
             return data
         days = raw.get("days")
         if isinstance(days, Mapping):
-            for key, value in days.items():
-                try:
-                    day = date.fromisoformat(str(key))
-                except ValueError:
-                    continue
-                if not isinstance(value, Mapping):
-                    continue
-                kind = value.get("kind")
-                override = DayOverride(
-                    kind=kind if kind in DAY_KINDS else None,
-                    departure=_parse_time(value.get("departure")) if value.get("departure") else None,
-                    precondition=(
-                        bool(value["precondition"])
-                        if value.get("precondition") is not None
-                        else None
-                    ),
-                )
-                if not override.empty:
-                    data.days[day] = override
+            data._load_days(days)
         vacations = raw.get("vacations")
         if isinstance(vacations, list):
-            for item in vacations:
-                try:
-                    start, end = (date.fromisoformat(str(x)) for x in item)
-                except (TypeError, ValueError):
-                    continue
-                data.add_vacation(start, end)
+            data._load_vacations(vacations)
         return data
+
+    def _load_days(self, days: Mapping[object, object]) -> None:
+        for key, value in days.items():
+            try:
+                day = date.fromisoformat(str(key))
+            except ValueError:
+                continue
+            if not isinstance(value, Mapping):
+                continue
+            override = DayOverride.from_dict(value)
+            if not override.empty:
+                self.days[day] = override
+
+    def _load_vacations(self, vacations: List[Any]) -> None:
+        for item in vacations:
+            try:
+                start, end = (date.fromisoformat(str(x)) for x in item)
+            except (TypeError, ValueError):
+                continue
+            self.add_vacation(start, end)
 
     # ── edits ────────────────────────────────────────────────────────────
     def set_day(self, day: date, override: DayOverride) -> None:
@@ -215,6 +226,23 @@ def _profile_departure(
     return entry.departure_hour, entry.need_pct
 
 
+def _planned_departure(
+    profile: Optional[EvProfile], weekday: int, kind: Optional[str], holiday: Optional[str]
+) -> Tuple[str, Optional[int], float]:
+    """Source, departure hour and need of a day without a trip, home or vacation."""
+    source = "profile"
+    if kind == DAY_DAYOFF or (kind is None and holiday):
+        weekday, source = SUNDAY, (DAY_DAYOFF if kind else "holiday")
+    elif kind == DAY_WORKDAY:
+        source = DAY_WORKDAY
+        if weekday >= 5:
+            weekday = _WORKDAY_FALLBACK
+    hour, need = _profile_departure(profile, weekday)
+    if kind == DAY_WORKDAY and hour is None:
+        hour, need = _profile_departure(profile, _WORKDAY_FALLBACK)
+    return source, hour, need
+
+
 def resolve_day(
     profile: Optional[EvProfile],
     day: date,
@@ -242,17 +270,7 @@ def resolve_day(
     if override.kind is None and calendar.on_vacation(day):
         return EvDay(day, "vacation", None, 0.0, holiday=holiday, precondition=override.precondition)
 
-    weekday = day.weekday()
-    source = "profile"
-    if override.kind == DAY_DAYOFF or (override.kind is None and holiday):
-        weekday, source = SUNDAY, (DAY_DAYOFF if override.kind else "holiday")
-    elif override.kind == DAY_WORKDAY:
-        source = DAY_WORKDAY
-        if weekday >= 5:
-            weekday = _WORKDAY_FALLBACK
-    hour, need = _profile_departure(profile, weekday)
-    if override.kind == DAY_WORKDAY and hour is None:
-        hour, need = _profile_departure(profile, _WORKDAY_FALLBACK)
+    source, hour, need = _planned_departure(profile, day.weekday(), override.kind, holiday)
     departure: Optional[datetime] = None
     if override.departure is not None:
         departure = at(override.departure)

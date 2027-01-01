@@ -264,26 +264,14 @@ class EvController:
             return
         settle = SETTLE[mode]
         last = self.last_command
-        if last is not None and current != last.on and now - last.at > settle:
-            # The switch moved away from our command: somebody else decided.
-            day = self.runtime.next_day
-            departure = day.departure if day is not None else None
-            self.manual_hold_until = departure if departure and departure > now else now + MANUAL_HOLD_FALLBACK
-            self.last_command = None
-            _LOGGER.info("EV control: manual change, holding until %s", self.manual_hold_until)
+        self._note_manual_change(now, current, settle)
         preheating = self.preheating(now)
         want = bool(plan.charge_now) or preheating
         if not want:
             self.ups_wait_since = None
         await self._apply_preheat_current(options, plan, preheating)
-        if self.manual_hold_until is not None:
-            # The hold ends at departure, or as soon as the switch is back
-            # where the plan wants it (the person undid their change).
-            if now < self.manual_hold_until and current != want:
-                return
-            self.manual_hold_until = None
-            if current == want:
-                self.last_command = _Command(want, now)
+        if self._manual_hold_active(now, current, want):
+            return
         if want and not self.on_home_battery() and options.get(CONF_EV_CURRENT_CONTROL, DEFAULT_EV_CURRENT_CONTROL):
             await self._apply_current(options, plan)
         if current == want:
@@ -292,6 +280,35 @@ class EvController:
             return
         if last is not None and last.on == want and now - last.at <= settle:
             return  # sent, the device has not answered yet
+        await self._command_switch(now, options, switch, want)
+
+    def _note_manual_change(self, now: datetime, current: bool, settle: timedelta) -> None:
+        """Hold when the switch moved away from our command: somebody else decided."""
+        last = self.last_command
+        if last is None or current == last.on or now - last.at <= settle:
+            return
+        day = self.runtime.next_day
+        departure = day.departure if day is not None else None
+        self.manual_hold_until = departure if departure and departure > now else now + MANUAL_HOLD_FALLBACK
+        self.last_command = None
+        _LOGGER.info("EV control: manual change, holding until %s", self.manual_hold_until)
+
+    def _manual_hold_active(self, now: datetime, current: bool, want: bool) -> bool:
+        """Whether a manual change still wins; clears a hold that is over.
+
+        The hold ends at departure, or as soon as the switch is back where the
+        plan wants it (the person undid their change).
+        """
+        if self.manual_hold_until is None:
+            return False
+        if now < self.manual_hold_until and current != want:
+            return True
+        self.manual_hold_until = None
+        if current == want:
+            self.last_command = _Command(want, now)
+        return False
+
+    async def _command_switch(self, now: datetime, options: Dict[str, Any], switch: str, want: bool) -> None:
         if want and not self.on_home_battery() and not self._box_ready_for_car(now, options):
             return
         if await self._set_charging(switch, options, want):
