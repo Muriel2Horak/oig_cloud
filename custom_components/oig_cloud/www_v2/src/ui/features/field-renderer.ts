@@ -11,10 +11,14 @@ import { html, css, unsafeCSS, nothing } from 'lit';
 import type { TemplateResult } from 'lit';
 import { CSS_VARS } from '@/ui/theme';
 import type { EntityEntry } from '@/ui/components/entity-picker';
+import { resolveDisplayName } from '@/ui/components/entity-picker';
 import '@/ui/components/entity-picker';
 import type { FieldDef } from '@/ui/features/settings';
 
 const u = unsafeCSS;
+
+/** Upper bound of the entity_list widget; matches the backend's MAX_EXTRA_ENTITIES. */
+export const ENTITY_LIST_MAX = 10;
 
 export interface FieldPresenterContext {
   value: unknown;
@@ -95,6 +99,49 @@ function renderDiffHint(f: FieldDef, ctx: FieldPresenterContext): TemplateResult
   return html`<span class="diff-hint" data-testid="diff-hint">Bylo: ${oldText} → Nyní: ${newText}</span>`;
 }
 
+/** entity_list — several entities stored as comma-separated ids (AI extra sensors) */
+function renderEntityListField(f: FieldDef, ctx: FieldPresenterContext): TemplateResult {
+  const { value: raw, onChange, entityCatalog } = ctx;
+  const ids = String(raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const write = (next: string[]) => onChange(next.join(','));
+  return html`
+      <div class="row">
+        ${renderLabel(f)}
+        <div class="row-control entity-list">
+          ${ids.map((id) => html`
+            <span class="entity-chip" data-testid="entity-chip" title=${id}>
+              ${resolveDisplayName(id, entityCatalog)}
+              <button type="button" aria-label="Odebrat"
+                @click=${() => write(ids.filter((x) => x !== id))}>✕</button>
+            </span>`)}
+          ${ids.length < ENTITY_LIST_MAX ? html`
+            <oig-entity-picker
+              .value=${''}
+              .domain=${''}
+              .optional=${true}
+              .entities=${entityCatalog}
+              placeholder="přidat entitu…"
+              @entity-change=${(e: CustomEvent) => {
+                const picked = String(e.detail?.value ?? '');
+                const picker = e.target as { value?: string } | null;
+                if (picker) picker.value = '';
+                if (picked && !ids.includes(picked)) write([...ids, picked]);
+              }}
+            ></oig-entity-picker>` : nothing}
+        </div>
+        ${renderDiffHint(f, ctx)}
+      </div>`;
+}
+
+function textPlaceholder(f: FieldDef, isSecret: boolean, ctx: FieldPresenterContext): string {
+  if (!isSecret) return f.optional ? 'nevyplněno' : '';
+  if (!ctx.secretSet) return 'nenastaveno';
+  // Revealed-to-edit (wizard, after "Změnit") vs. the original
+  // always-input surface (settings tab, no reveal flow) — same
+  // set-but-unedited fact, different phrasing per surface.
+  return ctx.onRevealSecret ? '(zadejte novou hodnotu)' : '••••• (nastaveno)';
+}
+
 export function renderFieldPresenter(f: FieldDef, ctx: FieldPresenterContext): TemplateResult {
   const { value: raw, dirty, secretSet, onChange, entityCatalog, disabled } = ctx;
 
@@ -148,6 +195,8 @@ export function renderFieldPresenter(f: FieldDef, ctx: FieldPresenterContext): T
       </div>`;
   }
 
+  if (f.type === 'entity_list') return renderEntityListField(f, ctx);
+
   // text — may be entity field or plain text / secret
   if (f.entity) {
     const currentVal = String(raw ?? '');
@@ -191,14 +240,7 @@ export function renderFieldPresenter(f: FieldDef, ctx: FieldPresenterContext): T
   }
 
   const val = isSecret ? '' : String(raw ?? '');
-  const placeholder = isSecret
-    ? (secretSet
-        // Revealed-to-edit (wizard, after "Změnit") vs. the original
-        // always-input surface (settings tab, no reveal flow) — same
-        // set-but-unedited fact, different phrasing per surface.
-        ? (ctx.onRevealSecret ? '(zadejte novou hodnotu)' : '••••• (nastaveno)')
-        : 'nenastaveno')
-    : (f.optional ? 'nevyplněno' : '');
+  const placeholder = textPlaceholder(f, isSecret, ctx);
   return html`
     <div class="row">
       ${renderLabel(f)}
@@ -228,6 +270,18 @@ export const fieldStyles = css`
     border-bottom: 1px dashed ${u(CSS_VARS.divider)};
   }
   .row:last-of-type { border-bottom: none; }
+
+  /* entity_list widget: chips of chosen entities + an add picker */
+  .entity-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .entity-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 12px; padding: 2px 4px 2px 8px; border-radius: 12px;
+    background: rgba(127, 127, 127, 0.15); color: ${u(CSS_VARS.textPrimary)};
+  }
+  .entity-chip button {
+    border: none; background: none; cursor: pointer; font-size: 11px;
+    color: ${u(CSS_VARS.textSecondary)}; padding: 0 2px;
+  }
 
   /* Review-mode diff hint (UX-SPEC §3/§6) — full-width, directly under the
      control, muted like the existing field-help .hint treatment. */

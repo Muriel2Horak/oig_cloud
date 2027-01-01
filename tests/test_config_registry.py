@@ -92,7 +92,7 @@ def test_modules_and_battery_sections_ported():
     assert set(modules) == {
         "enable_solar_forecast", "enable_battery_prediction", "enable_pricing",
         "enable_boiler", "enable_statistics", "enable_extended_sensors",
-        "enable_chmu_warnings", "box_has_home56",
+        "enable_chmu_warnings", "box_has_home56", "enable_ev",
     }
     assert {"charge_rate_kw", "balancing_enabled", "cheap_window_percentile"} <= set(battery)
     assert battery["charge_rate_kw"].mirror == "home_charge_rate"
@@ -224,7 +224,7 @@ def test_coerce_value_truncates_long_string_to_200():
 # --- section: basic ---------------------------------------------------------
 
 
-def test_basic_section_has_six_fields():
+def test_basic_section_fields():
     basic = fields_for_section("basic")
     assert set(basic) == {
         "standard_scan_interval",
@@ -232,6 +232,10 @@ def test_basic_section_has_six_fields():
         "data_source_mode",
         "local_proxy_stale_minutes",
         "local_event_debounce_ms",
+        "control_via_proxy",
+        "proxy_max_charge_current_a",
+        "proxy_export_limit_w",
+        "proxy_ups_charge_current_a",
         "enable_dashboard",
     }
 
@@ -247,6 +251,8 @@ def test_pricing_section_has_distributor_selector_and_confirmed_price_fields():
         # Relocated from pricing_supplier (UX-SPEC §3/§4, owner correction
         # round 2) — see test_distribution_fee_and_vat_rate_moved_to_pricing_section.
         "distribution_fee_vt_kwh", "distribution_fee_nt_kwh", "vat_rate",
+        # Optional distributor meter readings (grid_metering).
+        "grid_meter_import_statistic", "grid_meter_export_statistic",
     }
     assert pricing["confirmed_distribution_distributor"].section == "pricing"
     assert pricing["confirmed_distribution_distributor"].enum

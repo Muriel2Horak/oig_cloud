@@ -5,6 +5,97 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2027-01-01
+
+### Added
+- **Box control through the OIG Proxy.** With the new option "Řídit přes OIG Proxy" on and the data
+  source local, `set_box_mode`, `set_grid_delivery` and `set_boiler_mode` write the proxy's
+  settings entities instead of the cloud portal; when the integration falls back to cloud, writes
+  go to the cloud as before. Everything still runs through the service shield queue. The shield
+  finishes a local step when the OIG Proxy reports the box's ack for its setting (entity
+  `control_last_result`, OIG Proxy 2.1.2+), so it does not wait for the box's rare parameter
+  table. On a timeout or dropped result, or none within 4 minutes, it sends the setting once more;
+  if that fails too, the step goes through the cloud where possible, otherwise it fails and frees
+  the queue. The box mode also follows the box's own mode event ("HG I Start", "HG IV-UPS Start")
+  published by the proxy, so HA, the shield and the planner see a mode change at once instead of
+  when the box next sends its parameter table (once 15 minutes later). When the box applies a mode
+  without logging that event, the mode it acknowledged counts once it reports "SetAsReq End"
+  (settings applied). The Home UPS charge current step accepts the integration's mode as well as
+  the proxy's, so it is no longer refused while the proxy's entity still shows the old mode.
+- `set_box_mode` accepts `charge_current` (A): the shield sets Home UPS, waits for the box to
+  confirm it, then writes the charge current (entering Home UPS resets it to 50 A). Capped by the
+  box's own limit and an optional user cap.
+- New option "Nabíjecí proud v Home UPS přes proxy" (`proxy_ups_charge_current_a`, default 0 = off).
+  While the proxy controls the box, every switch to Home UPS, the planner's included, gets this
+  charge current as a separate shield step after the box confirmed the mode. The planner then
+  assumes this current times the live battery voltage as its grid charging power instead of
+  `charge_rate_kw`.
+- New services `battery_export` and `stop_battery_export` sell battery energy to the grid with a
+  power limit. An export always ends: at its end time, at an HA restart (retried until the box
+  reports it stopped) or when SoC reaches the minimum; the previous export limit is restored.
+- **Electric car charging plan.** Learns departures from the car's SoC statistics and charges in the
+  cheapest quarter-hours before them, sharing the main breaker with the boiler and the battery. Calendar
+  with Czech holidays, vacations and trips, charge now / charge by, charger switch and current control, the
+  car's own charge limit, heating before departure, and a new "Auto" dashboard tab with a discovery wizard.
+  When the car reports no SoC, the plan goes on from the charger's status and energy meter.
+- **Boiler heating forecast** (`sensor.oig_<box>_boiler_heating_forecast`), calibrated on measured heat,
+  hot-water circulation from the learned draw profile, and discovery of the boiler's entities.
+- **HOLD and export as planner actions** through the OIG Proxy, off by default. HOLD raises the box's
+  battery minimum to the current SoC; every write is read back and the configured minimum is restored
+  on failure, restart and unload.
+- **Grid energy and cost from the distributor's meter** (e.g. ČEZ PND statistics), with re-pricing of late
+  readings and deviation sensors.
+- Spot price forecast beyond the published prices (off by default), and an opt-in to share anonymous
+  15-minute energy data.
+- **Full battery ahead of ČHMÚ warnings that may bring the grid down.** A new battery setting,
+  off by default. For wind, thunderstorms, ice and heavy snow the planner charges to 100 % in the
+  cheapest hours left and keeps the battery full from two hours before the warning until it ends.
+  It answers orange and red warnings; yellow ones that concern the grid can be added.
+
+### Changed
+- **A mode set by hand is kept** to the end of the next quarter-hour at least, instead of being
+  reverted by the planner within minutes.
+- The boiler counts as a load outside the backup circuit unless `boiler_on_backup_circuit` is on.
+- **The AI evaluation became a situation-aware advisor.** It used to speak only when the anomaly
+  detector fired, saw two hours of plan, and mostly repeated phase-imbalance advice. It now gets a
+  compact snapshot of the live system: the planner's mode blocks with grid charging, price and the
+  Home 1 extra cost, an hourly table of buy and sell prices, solar, load, export, SoC and VT/NT,
+  precomputed cheapest windows (including the cheapest time for a washing machine, dishwasher or
+  boiler, where exported surplus is priced at the sell price), the solar forecast, the boiler,
+  real ČHMÚ warnings, today's cost and up to 10 Home Assistant sensors the owner picks in the AI
+  settings (only name, state and unit are sent). It answers with a situation, risks and at most
+  three timed actions with the reason and the saving, which the dashboard AI tile renders.
+- Advice runs at 06, 14 and 20 h, when warnings, tomorrow's prices, the solar forecast or the
+  chosen sensors change, on anomalies, and on demand with the tile's "Obnovit" button (at most
+  once per 5 minutes, admin-only `POST /api/oig_cloud/{box}/ai/eval/refresh`).
+- The Groq model chain is `qwen/qwen3.8-27b`, then `openai/gpt-oss-20b`; the models Groq shut down are gone.
+- Dashboard build tooling moved to vite 7 and vitest 4 (npm audit: 23 advisories, 2 critical, down
+  to 7 moderate in lint tooling). The build keeps the previous browser target, so older Home
+  Assistant app webviews still load the dashboard.
+
+### Fixed
+- The AI evaluation got no answer on Groq's free plan: the request was larger than its tokens-per-minute
+  limit (HTTP 413) and the fallback `groq/compound-mini` was shut down. The answer now has a stated
+  limit, a refused question is asked again in fewer words, and `openai/gpt-oss-20b` is the fallback.
+  An answer that arrived in several parts was cut after the first one and thrown away; it is read whole.
+- **Every ČHMÚ warning in the country was shown as local.** ČHMÚ sends district codes and no
+  geometry, and any code counted as a match. A warning is now local only when it was issued for
+  the district (ORP) the home lies in and for its altitude. The district is found from boundaries
+  bundled with the integration; the location is not sent anywhere.
+- A warning was lost when the same event started at the same hour in another district.
+- The planner's battery minimum is the configured one while the integration manages it in the box,
+  never its own temporary value read back.
+- The car on the backup output is no longer learned as house load.
+- After a Home Assistant restart the box mode sensor showed "Home UPS" for 5-7 s because the
+  integration fetched stale cloud data before the proxy came up. In local mode it now waits for
+  local telemetry (at most the existing startup grace period) before falling back to the cloud.
+- With several boxes, the service shield confirmed `set_boiler_mode` against the default box's
+  sensor instead of the box the call targets (from PR #50).
+- The AI prompt showed the battery in kWh under a "SoC %" heading.
+- A grid jump inside a planned HOME UPS grid-charging slot is no longer reported as an anomaly.
+- Setup and the first tick both armed the hourly AI timer, so every hour ran two AI calls.
+- A failed AI call is now logged with the model, HTTP status and the provider's error code.
+
 ## [2.4.12] - 2026-12-29
 
 ### Fixed

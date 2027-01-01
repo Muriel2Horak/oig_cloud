@@ -12,6 +12,7 @@ request body.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -28,7 +29,7 @@ async def generate_eval_report(
     hass: Any,
     config_entry: Any,
     system_prompt: str,
-    user_message: str,
+    user_message: str | Sequence[str],
 ) -> str | None:
     """Call the configured AI provider and return raw markdown, or None.
 

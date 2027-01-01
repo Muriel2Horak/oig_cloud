@@ -2,7 +2,7 @@
 ČHMÚ (Český hydrometeorologický ústav) CAP XML API klient.
 
 Stahuje a parsuje CAP (Common Alerting Protocol) XML bulletiny s meteorologickými varováními.
-Filtruje varování podle GPS souřadnic (point-in-polygon/circle).
+Filtruje varování podle GPS souřadnic (okres ORP, případně polygon/circle).
 """
 
 import asyncio
@@ -17,10 +17,16 @@ from zoneinfo import ZoneInfo
 import aiohttp
 import async_timeout
 
+from .chmu_districts import find_district
+
 _LOGGER = logging.getLogger(__name__)
 
 # --- CAP 1.2 Namespace ---
 CAP_NS = "{urn:oasis:names:tc:emergency:cap:1.2}"
+
+# Kód obce s rozšířenou působností; jediné určení místa, které ČHMÚ posílá.
+DISTRICT_GEOCODE = "CISORP"
+METERS_PER_FOOT = 0.3048  # CAP udává výšky ve stopách
 
 # ČHMÚ CAP XML feed:
 # Původní URL (www.chmi.cz/.../XOCZ50_OKPR.xml) je nově 404; ČHMÚ přesunulo CAP do open data.
@@ -29,10 +35,10 @@ CHMU_CAP_BASE_URL = "https://opendata.chmi.cz/meteorology/weather/alerts/cap/"
 
 # Severity mapping podle CAP 1.2 standardu
 SEVERITY_MAP: Dict[str, int] = {
-    "Minor": 1,  # Žluté varování
-    "Moderate": 2,  # Oranžové varování
-    "Severe": 3,  # Červené varování
-    "Extreme": 4,  # Fialové varování
+    "Minor": 1,  # Bez výstrahy / informace
+    "Moderate": 2,  # Žlutá výstraha (nízký stupeň)
+    "Severe": 3,  # Oranžová výstraha (vysoký stupeň)
+    "Extreme": 4,  # Červená výstraha (extrémní stupeň)
 }
 
 # Fallback: ČHMÚ awareness level (pokud severity chybí)
@@ -49,6 +55,15 @@ class ChmuApiError(Exception):
     pass
 
 
+def _district_codes(area: Dict[str, Any]) -> set[str]:
+    """Kódy ORP, pro které oblast výstrahy platí."""
+    return {
+        geocode["value"]
+        for geocode in area.get("geocodes") or []
+        if geocode["name"] == DISTRICT_GEOCODE
+    }
+
+
 class ChmuApi:
     """API klient pro ČHMÚ CAP XML bulletiny."""
 
@@ -61,6 +76,8 @@ class ChmuApi:
         self._last_data: Dict[str, Any] = {}
         self._cache_time: Optional[datetime] = None
         self.timezone = ZoneInfo("Europe/Prague")
+        # Nadmořská výška domu v metrech; 0 nebo None = neznámá.
+        self.elevation: Optional[float] = None
         self._session: Optional[aiohttp.ClientSession] = None
 
     # ---------- Cache management ----------
@@ -306,10 +323,19 @@ class ChmuApi:
                     "polygon": polygon,
                     "circle": circle,
                     "geocodes": geocodes,
+                    "altitude_m": self._parse_feet(area_elem, "altitude"),
+                    "ceiling_m": self._parse_feet(area_elem, "ceiling"),
                 }
             )
 
         return areas
+
+    def _parse_feet(self, area_elem: ET.Element, tag: str) -> Optional[float]:
+        """Výškové omezení oblasti v metrech, None když chybí."""
+        try:
+            return float(self._get_text(area_elem, tag, "")) * METERS_PER_FOOT
+        except ValueError:
+            return None
 
     def _parse_polygon(self, polygon_text: str) -> Optional[List[Tuple[float, float]]]:
         """
@@ -489,6 +515,52 @@ class ChmuApi:
 
         return local_alerts, filter_method
 
+    def _narrow_to_district(
+        self,
+        alerts: List[Dict[str, Any]],
+        filter_method: str,
+        district: Optional[str],
+        elevation: Optional[float],
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        """Ponechá výstrahy vydané pro okres a výšku, kde místo leží.
+
+        ČHMÚ neposílá geometrii, jen kódy ORP, a samotná přítomnost kódu ještě
+        neznamená, že výstraha platí tady. Mimo ČR okres neznáme a výstrahu
+        podle něj vyloučit nejde.
+        """
+        if not district:
+            return alerts, filter_method
+        local = [
+            alert
+            for alert in alerts
+            if any(
+                self._altitude_applies(area, elevation)
+                and self._covers_district(area, district)
+                for area in alert.get("areas", [])
+            )
+        ]
+        if filter_method == "geocode_fallback":
+            filter_method = "district_match"
+        return local, filter_method
+
+    @staticmethod
+    def _covers_district(area: Dict[str, Any], district: str) -> bool:
+        codes = _district_codes(area)
+        return not codes or district in codes
+
+    @staticmethod
+    def _altitude_applies(area: Dict[str, Any], elevation: Optional[float]) -> bool:
+        """Výstraha „nad 700 m“ neplatí pro dům v údolí.
+
+        Nulovou výšku má Home Assistant, dokud ji nikdo nenastaví.
+        """
+        if not elevation:
+            return True
+        lowest, highest = area.get("altitude_m"), area.get("ceiling_m")
+        return (lowest is None or elevation >= lowest) and (
+            highest is None or elevation <= highest
+        )
+
     def _match_area(
         self, area: Dict[str, Any], point: Tuple[float, float]
     ) -> Tuple[bool, str]:
@@ -647,7 +719,12 @@ class ChmuApi:
         result = []
 
         for alert in alerts:
-            key = f"{alert.get('event', '')}_{alert.get('onset', '')}"
+            # Stejný jev od stejné hodiny může platit i jinde nebo s jiným koncem.
+            codes = sorted(set().union(*map(_district_codes, alert.get("areas", []))))
+            key = (
+                f"{alert.get('event', '')}_{alert.get('onset', '')}"
+                f"_{alert.get('expires', '')}_{codes}"
+            )
             lang = alert.get("language", "en")
 
             if key not in seen:
@@ -688,7 +765,8 @@ class ChmuApi:
                 "local_warnings_count": 2,
                 "highest_severity_cz": 3,
                 "gps_location": {"latitude": ..., "longitude": ...},
-                "filter_method": "polygon_match",
+                "district": "2101",  # ORP místa, None mimo ČR
+                "filter_method": "district_match",
                 "last_update": "2025-10-24T10:15:23+02:00",
                 "source": "ČHMÚ CAP Feed",
             }
@@ -715,8 +793,12 @@ class ChmuApi:
             all_alerts = self._prefer_czech_language(all_alerts)
 
             # 4. Filtrovat podle lokality
+            district = await asyncio.to_thread(find_district, latitude, longitude)
             local_alerts, filter_method = self._filter_by_location(
                 all_alerts, latitude, longitude
+            )
+            local_alerts, filter_method = self._narrow_to_district(
+                local_alerts, filter_method, district, self.elevation
             )
 
             # 5. Vybrat top lokální varování
@@ -742,6 +824,7 @@ class ChmuApi:
                     "latitude": latitude,
                     "longitude": longitude,
                 },
+                "district": district,
                 "filter_method": filter_method,
                 "last_update": datetime.now(self.timezone).isoformat(),
                 "source": "ČHMÚ CAP Feed",

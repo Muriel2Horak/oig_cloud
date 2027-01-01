@@ -9,6 +9,7 @@
     },
     "error": {
       "api_key_required_for_frequent_updates": "⚠️ For updates every 4 hours or every hour, API key from Forecast.Solar is required",
+      "invalid_statistic_id": "Invalid ID: enter a statistic as domain:name (e.g. cez_pnd:859182400000000000_consumption) or an entity such as sensor.name.",
       "solcast_api_key_required": "⚠️ Solcast API key is required",
       "solcast_site_id_required": "⚠️ Solcast site ID is required",
       "cannot_connect": "Failed to connect to OIG Cloud API",
@@ -202,7 +203,11 @@
           "local_event_debounce_ms": "Local event debounce (ms)",
           "local_proxy_stale_minutes": "Fallback to cloud after (minutes)",
           "notifications_scan_interval": "Notifications interval (seconds)",
-          "standard_scan_interval": "Basic data (seconds)"
+          "standard_scan_interval": "Basic data (seconds)",
+          "control_via_proxy": "Control through OIG Proxy",
+          "proxy_max_charge_current_a": "Charge current cap via proxy (A)",
+          "proxy_export_limit_w": "Battery export cap via proxy (W)",
+          "proxy_ups_charge_current_a": "Home UPS charge current via proxy (A)"
         },
         "data_description": {
           "data_source_mode": "Cloud only = always read from cloud; Local only = read mapped local entities (if proxy is stale > this limit, temporarily fall back to cloud until it recovers)",
@@ -212,7 +217,11 @@
           "local_event_debounce_ms": "Debounce for event-driven refresh from local entities (lower = faster response, higher = fewer updates)",
           "local_proxy_stale_minutes": "Switch back to cloud after this many minutes without local data; switch back to local automatically when proxy resumes",
           "notifications_scan_interval": "How often to poll cloud notifications (recommended 300-900 seconds)",
-          "standard_scan_interval": "How often to load consumption, production, battery status and other basic data (minimum 30 seconds, recommended 30-60 seconds)"
+          "standard_scan_interval": "How often to load consumption, production, battery status and other basic data (minimum 30 seconds, recommended 30-60 seconds)",
+          "control_via_proxy": "While the integration reads locally, writes (mode, grid delivery, boiler) go through the OIG Proxy. After falling back to cloud they go through the cloud. Charge current and battery export work only through the proxy.",
+          "proxy_max_charge_current_a": "0 = the box limit (A_MAX_CHRG). Otherwise the lower of the two.",
+          "proxy_export_limit_w": "0 = the box's current export limit. Battery export never exceeds this value.",
+          "proxy_ups_charge_current_a": "Written after every switch to Home UPS (also by the planner); the planner then assumes this current times the battery voltage. 0 = the box default (50 A)."
         },
         "description": "{step}\n{progress}\n\nSet how often data should be loaded from OIG Cloud.\n\n💡 **Tip:** Shorter interval = more current data, but higher load on API servers.",
         "title": "⏱️ Data Loading Intervals"
@@ -260,6 +269,8 @@
           "fixed_price_nt_kwh": "Fixed purchase price LT (CZK/kWh)",
           "fixed_price_vt_kwh": "Fixed purchase price HT (CZK/kWh)",
           "go_back": "⬅️ I want to go back (check + click Submit)",
+          "grid_meter_export_statistic": "Grid export from the distributor's meter (statistic or entity)",
+          "grid_meter_import_statistic": "Grid import from the distributor's meter (statistic or entity)",
           "tariff_count": "Number of tariffs",
           "tariff_nt_start_weekday": "LT start weekday (hour1,hour2)",
           "tariff_nt_start_weekend": "LT start weekend (hour1,hour2)",
@@ -273,6 +284,8 @@
           "fixed_price_nt_kwh": "Fixed purchase price LT without VAT and distribution.",
           "fixed_price_vt_kwh": "Fixed purchase price HT without VAT and distribution.",
           "go_back": "Check this box and press 'Submit' - you will go back one step",
+          "grid_meter_export_statistic": "Optional. Statistic ID of the metered export, e.g. cez_pnd:EAN_production. Empty = OIG data only.",
+          "grid_meter_import_statistic": "Optional. Statistic ID of the metered import, e.g. cez_pnd:EAN_consumption from the ČEZ Distribuce PND integration, or an energy entity with statistics. Hours the distributor has measured (usually the next day) replace the OIG data and costs are recalculated. Empty = OIG data only.",
           "tariff_count": "💡 Click 'Submit' to show parameters according to number of tariffs",
           "tariff_nt_start_weekday": "LT start on weekday. Format: hour1,hour2 (e.g., '22,2' = 22:00 evening and 02:00 morning)",
           "tariff_nt_start_weekend": "LT start on weekend. Format: hour1,hour2 (e.g., '0' = LT all day)",
@@ -597,7 +610,13 @@
           "max_ups_price_czk": "Maximum UPS charging price (CZK/kWh)",
           "min_capacity_percent": "Minimum battery capacity (%)",
           "disable_planning_min_guard": "Disable planning minimum guard",
-          "target_capacity_percent": "Target battery capacity (%)"
+          "target_capacity_percent": "Target battery capacity (%)",
+          "battery_hold_planning": "Battery HOLD planning",
+          "battery_export_planning": "Battery export planning",
+          "bat_min_change_cost_czk": "Battery minimum change cost (CZK)",
+          "hold_readback_timeout_seconds": "Change readback timeout (s)",
+          "hold_cooldown_minutes": "Pause after an unverified minimum change (min)",
+          "hold_max_bat_min_writes_per_hour": "Maximum minimum writes per hour"
         },
         "data_description": {
           "balancing_economic_threshold": "On days 5-7 after last balance, use this price threshold (typically 2.5 CZK/kWh)",
@@ -610,7 +629,13 @@
           "max_ups_price_czk": "Hard safety limit: never charge from grid if price is higher than this value",
           "min_capacity_percent": "If capacity drops below this value, charging starts",
           "disable_planning_min_guard": "Allows the planner to go below the planning minimum (more aggressive optimization)",
-          "target_capacity_percent": "Optimal capacity to charge to"
+          "target_capacity_percent": "Optimal capacity to charge to",
+          "battery_hold_planning": "Enables the HOLD action; off by default.",
+          "battery_export_planning": "Enables exporting battery energy to the grid; off by default.",
+          "bat_min_change_cost_czk": "Cost per minimum change. Flash wear is not yet characterized.",
+          "hold_readback_timeout_seconds": "Default 120 s; measured readback took 35–70 s.",
+          "hold_cooldown_minutes": "When a battery-minimum change is not read back, HOLD and export stay off this long and your minimum is restored.",
+          "hold_max_bat_min_writes_per_hour": "Limits battery-minimum writes to reduce wear."
         },
         "description": "{step}\n{progress}\n\n📖 **What this module does:**\nIntelligently optimizes home battery charging according to spot electricity prices and solar production forecast. Automatically charges during cheapest hours.\n\n🔧 **What is needed:**\n• ☀️ Solar forecast (must be enabled)\n• ⚡ Extended sensors (must be enabled)\n• 📈 Spot electricity prices\n\n⚠️ **Experimental feature** - may require fine-tuning of parameters\n\n⚠️ **This module is required for:**\n• 📊 Dashboard (web interface)",
         "title": "🔋 Battery Prediction Configuration"
@@ -734,7 +759,11 @@
           "local_event_debounce_ms": "Local event debounce (ms)",
           "local_proxy_stale_minutes": "Fallback to cloud after (minutes)",
           "notifications_scan_interval": "Notifications interval (seconds)",
-          "standard_scan_interval": "Basic data (seconds)"
+          "standard_scan_interval": "Basic data (seconds)",
+          "control_via_proxy": "Control through OIG Proxy",
+          "proxy_max_charge_current_a": "Charge current cap via proxy (A)",
+          "proxy_export_limit_w": "Battery export cap via proxy (W)",
+          "proxy_ups_charge_current_a": "Home UPS charge current via proxy (A)"
         },
         "data_description": {
           "data_source_mode": "Cloud only = always cloud; Local only = mapped local entities (falls back to cloud when proxy is stale/unavailable)",
@@ -744,7 +773,11 @@
           "local_event_debounce_ms": "Debounce for event-driven refresh from local entities (lower = faster updates, higher = fewer updates)",
           "local_proxy_stale_minutes": "Fallback to cloud if the local proxy has not sent any data for longer than this limit",
           "notifications_scan_interval": "How often to poll cloud notifications (recommended 300-900 seconds)",
-          "standard_scan_interval": "How often to load consumption, production, battery status and other basic data (minimum 30 seconds, recommended 30-60 seconds)"
+          "standard_scan_interval": "How often to load consumption, production, battery status and other basic data (minimum 30 seconds, recommended 30-60 seconds)",
+          "control_via_proxy": "While the integration reads locally, writes (mode, grid delivery, boiler) go through the OIG Proxy. After falling back to cloud they go through the cloud. Charge current and battery export work only through the proxy.",
+          "proxy_max_charge_current_a": "0 = the box limit (A_MAX_CHRG). Otherwise the lower of the two.",
+          "proxy_export_limit_w": "0 = the box's current export limit. Battery export never exceeds this value.",
+          "proxy_ups_charge_current_a": "Written after every switch to Home UPS (also by the planner); the planner then assumes this current times the battery voltage. 0 = the box default (50 A)."
         },
         "description": "{step}\n{progress}\n\nSet how often data should be loaded from OIG Cloud.\n\n💡 **Tip:** Shorter interval = more current data, but higher load on API servers.",
         "title": "⏱️ Data Loading Intervals"
@@ -792,6 +825,8 @@
           "fixed_price_nt_kwh": "Fixed purchase price LT (CZK/kWh)",
           "fixed_price_vt_kwh": "Fixed purchase price HT (CZK/kWh)",
           "go_back": "⬅️ I want to go back (check + click Submit)",
+          "grid_meter_export_statistic": "Grid export from the distributor's meter (statistic or entity)",
+          "grid_meter_import_statistic": "Grid import from the distributor's meter (statistic or entity)",
           "tariff_count": "Number of tariffs",
           "tariff_nt_start_weekday": "LT start weekday (hour1,hour2)",
           "tariff_nt_start_weekend": "LT start weekend (hour1,hour2)",
@@ -805,6 +840,8 @@
           "fixed_price_nt_kwh": "Fixed purchase price LT without VAT and distribution.",
           "fixed_price_vt_kwh": "Fixed purchase price HT without VAT and distribution.",
           "go_back": "Check this box and press 'Submit' - you will go back one step",
+          "grid_meter_export_statistic": "Optional. Statistic ID of the metered export, e.g. cez_pnd:EAN_production. Empty = OIG data only.",
+          "grid_meter_import_statistic": "Optional. Statistic ID of the metered import, e.g. cez_pnd:EAN_consumption from the ČEZ Distribuce PND integration, or an energy entity with statistics. Hours the distributor has measured (usually the next day) replace the OIG data and costs are recalculated. Empty = OIG data only.",
           "tariff_count": "💡 Click 'Submit' to show parameters according to number of tariffs",
           "tariff_nt_start_weekday": "LT start on weekday. Format: hour1,hour2 (e.g., '22,2' = 22:00 evening and 02:00 morning)",
           "tariff_nt_start_weekend": "LT start on weekend. Format: hour1,hour2 (e.g., '0' = LT all day)",
@@ -917,7 +954,8 @@
           "ai_api_key": "API key",
           "ai_fallback_provider": "Fallback AI provider",
           "ai_fallback_api_key": "Fallback provider API key",
-          "ai_consent_cross_provider_fallback": "I consent to sending anonymised data to the fallback provider too"
+          "ai_consent_cross_provider_fallback": "I consent to sending anonymised data to the fallback provider too",
+          "ai_extra_entities": "Extra sensors for AI"
         },
         "data_description": {
           "ai_provider": "Optional; no provider is preselected or preferred.",
@@ -926,7 +964,8 @@
           "ai_api_key": "Leave blank to keep a previously stored key.",
           "ai_fallback_provider": "Optional; only used when the primary provider fails.",
           "ai_fallback_api_key": "Required together with the fallback provider; leave blank to store nothing.",
-          "ai_consent_cross_provider_fallback": "Without this consent the fallback provider is never used, even if stored."
+          "ai_consent_cross_provider_fallback": "Without this consent the fallback provider is never used, even if stored.",
+          "ai_extra_entities": "Up to 10 entities (weather, temperatures, big loads) the AI may see. Only name, state and unit are sent."
         }
       },
       "init": {
@@ -964,6 +1003,7 @@
     "error": {
       "invalid_auth": "Invalid credentials",
       "cannot_connect": "Failed to connect to OIG Cloud API",
+      "invalid_statistic_id": "Invalid ID: enter a statistic as domain:name (e.g. cez_pnd:859182400000000000_consumption) or an entity such as sensor.name.",
       "live_data_not_enabled": "'Live Data' is not enabled in OIG Cloud app. Enable it in app settings!",
       "unknown": "Unexpected error"
     }
@@ -1040,6 +1080,36 @@
         }
       },
       "name": "Apply heating plan"
+    },
+    "battery_export": {
+      "name": "Battery export to grid",
+      "description": "Discharges the battery to the grid up to the limit, only through the OIG Proxy. An export always has an end.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "Battery Box, when you have more than one."
+        },
+        "limit": {
+          "name": "Limit (W)",
+          "description": "Export power limit. At most the configured cap, else the current export limit."
+        },
+        "duration_minutes": {
+          "name": "Duration (min)",
+          "description": "How long to export. Give this or an end time."
+        },
+        "until": {
+          "name": "Until",
+          "description": "End time of the export. Give this or a duration."
+        },
+        "acknowledgement": {
+          "name": "Acknowledgement",
+          "description": "I acknowledge this changes a live system."
+        },
+        "warning": {
+          "name": "Grid export warning",
+          "description": "Export to the grid must be approved by the distribution operator."
+        }
+      }
     },
     "cancel_boiler_plan": {
       "description": "Cancels the active boiler heating plan and removes planned automations.",
@@ -1121,6 +1191,10 @@
         "mode": {
           "description": "Battery Box mode",
           "name": "Mode"
+        },
+        "charge_current": {
+          "name": "Charge current",
+          "description": "Grid charging current in Home UPS (A). Only through the OIG Proxy."
         }
       },
       "name": "Set Battery Box Mode"
@@ -1172,6 +1246,20 @@
         }
       },
       "name": "Set Grid Delivery Mode"
+    },
+    "stop_battery_export": {
+      "name": "Stop battery export",
+      "description": "Turns off battery export to the grid and restores the previous export limit.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "Battery Box, when you have more than one."
+        },
+        "acknowledgement": {
+          "name": "Acknowledgement",
+          "description": "I acknowledge this changes a live system."
+        }
+      }
     }
   },
   "issues": {

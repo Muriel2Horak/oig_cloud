@@ -12,6 +12,7 @@ from homeassistant.util import dt as dt_util
 from ..physics import simulate_interval
 from ..utils_common import format_time_label, parse_timeline_timestamp
 from .precedence_contract import PrecedenceLevel
+from ..types import CBB_MODE_HOME_I, CBB_MODE_HOME_UPS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -184,9 +185,22 @@ def build_plan_lock(
         if start_dt >= lock_until:
             break
         if ts_value:
-            lock_modes[str(ts_value)] = modes[i]
+            lock_modes[str(ts_value)] = _mode_for_action(modes[i])
 
     return lock_until, lock_modes
+
+
+def _mode_for_action(mode_or_action: Any) -> int:
+    """Resolve optimizer action identifiers to the physical inverter mode.
+
+    HOLD and EXPORT are implemented through proxy battery controls while the
+    box remains in Home 1; charging continues to use Home UPS.
+    """
+    if mode_or_action in {"discharge", "hold", "export"}:
+        return CBB_MODE_HOME_I
+    if mode_or_action == "charge":
+        return CBB_MODE_HOME_UPS
+    return mode_or_action
 
 
 def apply_mode_guard(

@@ -70,6 +70,15 @@ Integrace počítá metriky z dlouhodobých statistik (HA recorder), aby bylo vi
 - Denní výpočet SoH% z historie v recorderu (na základě čistých nabíjecích intervalů)
 - Ukládání výsledků do HA Storage a zobrazení v dashboardu
 
+### 🔌 **Data z elektroměru distributora (volitelné)**
+Spotřebu ze sítě a dodávku do sítě lze počítat podle skutečného měření distributora, například z integrace [ČEZ Distribuce PND](https://github.com/igracek/HACS_CEZD_PND). Distributor data posílá se zpožděním (obvykle druhý den ráno), proto:
+- hodiny, které distributor už naměřil, se počítají podle něj, ostatní podle OIG;
+- jakmile data dorazí, integrace dotčené hodiny a dny přepočítá (každou hodinu znovu čte tento a minulý měsíc);
+- celkové náklady za odběr a výdělek z dodávky (dnes, měsíc, rok) se u změřených hodin přecení cenou dané hodiny vážené odběrem z OIG;
+- přibudou senzory spotřeby a dodávky za měsíc a odchylky OIG od elektroměru za den a měsíc v kWh i v %. Kladná odchylka znamená, že box naměřil víc než elektroměr.
+
+Nastavení: *Ceny → Distribuce a DPH*, pole „Odběr / Dodávka podle elektroměru distributora“. Zadejte ID statistiky, u ČEZ PND `cez_pnd:<EAN>_consumption` a `cez_pnd:<EAN>_production`, nebo energetickou entitu se statistikami. Prázdná pole znamenají jen data OIG, beze změny chování.
+
 ### 🌦️ **ČHMÚ Meteorologická Varování**
 - Integrace s Českým hydrometeorologickým ústavem
 - Lokální varování filtrovaná podle GPS (z Solar Forecast nebo HA nastavení)

@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional
 from homeassistant.core import Context
 from homeassistant.util.dt import now as dt_now
 
+from ..control.proxy_control import WRITES_KEY
 from .telemetry import emit_shield_decision_event
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,26 +44,84 @@ def _split_grid_delivery_params(params: Dict[str, Any]) -> Optional[list[Dict[st
 
 
 _TOGGLE_KEYS = ("home_grid_v", "home_grid_vi")
+_CHARGE_KEY = "charge_current"
+
+
+def _without(params: Dict[str, Any], *keys: str) -> Dict[str, Any]:
+    return {k: v for k, v in params.items() if k not in keys}
+
+
+def _box_mode_step(params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if "mode" not in params:
+        return None
+    step = _without(params, *_TOGGLE_KEYS, _CHARGE_KEY)
+    step["_box_mode_step"] = "mode"
+    if params.get(_CHARGE_KEY) is not None:
+        # The charge step needs the box to report Home UPS, so this step must
+        # end on the mode readback, never on a power jump.
+        step["_await_readback"] = True
+    return step
+
+
+def _box_app_step(params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not any(k in params for k in _TOGGLE_KEYS):
+        return None
+    step = _without(params, "mode", _CHARGE_KEY)
+    step["_box_mode_step"] = "app"
+    return step
+
+
+def _box_charge_step(params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if params.get(_CHARGE_KEY) is None:
+        return None
+    step = _without(params, "mode", *_TOGGLE_KEYS)
+    step["_box_mode_step"] = "charge"
+    return step
 
 
 def _split_box_mode_params(params: Dict[str, Any]) -> Optional[list[Dict[str, Any]]]:
-    """Split mode+toggles into ordered steps: mode first, then app toggles.
+    """Split mode, toggles and charge current into ordered steps.
 
     The box can only process one value change at a time, so composite box mode
     calls must stay split. Order is critical: main mode must be set BEFORE
-    supplementary app bits are applied.
+    supplementary app bits are applied, and the charge current only after the
+    box confirmed Home UPS, because entering Home UPS resets it.
     """
-    has_mode = "mode" in params
-    has_toggles = any(k in params for k in _TOGGLE_KEYS)
-    if has_mode and has_toggles:
-        mode_params = {k: v for k, v in params.items() if k not in _TOGGLE_KEYS}
-        mode_params["_box_mode_step"] = "mode"
+    candidates = (_box_mode_step(params), _box_app_step(params), _box_charge_step(params))
+    steps = [step for step in candidates if step is not None]
+    return steps if len(steps) > 1 else None
 
-        app_params = {k: v for k, v in params.items() if k != "mode"}
-        app_params["_box_mode_step"] = "app"
 
-        return [mode_params, app_params]
-    return None
+# Ordered steps of the battery export services (see services.EXPORT_*_STEPS).
+_EXPORT_STEPS = {
+    "oig_cloud.battery_export": ("limit", "pv_off_on", "pv_on_on"),
+    "oig_cloud.stop_battery_export": ("pv_on_off", "pv_off_off", "finish"),
+}
+
+
+def _split_export_params(
+    service_name: str, params: Dict[str, Any]
+) -> Optional[list[Dict[str, Any]]]:
+    steps = _EXPORT_STEPS.get(service_name)
+    if not steps or params.get("_export_step"):
+        return None
+    return [{**params, "_export_step": step} for step in steps]
+
+
+def _always_proceed(params: Optional[Dict[str, Any]]) -> bool:
+    """Steps that must run even when the readback already shows the target.
+
+    - charge current: the readback can show a stale value after the box reset
+      the current on entering Home UPS (seen 2026-11-05: 100 A shown, 49 A charged);
+    - export finish: it clears the export window.
+    """
+    if not params:
+        return False
+    if params.get("_box_mode_step") == "charge":
+        return True
+    if params.get(_CHARGE_KEY) is not None and "mode" not in params:
+        return True
+    return params.get("_export_step") == "finish"
 
 
 # `_is_duplicate` reports WHERE the duplicate sits ("queue" / "running"), but the
@@ -115,6 +174,19 @@ def _is_duplicate(
     return None
 
 
+def _must_not_skip(params: Optional[Dict[str, Any]]) -> bool:
+    if _always_proceed(params):
+        return True
+
+    # For grid delivery limit step, always proceed (don't skip early)
+    if params and params.get("_grid_delivery_step") == "limit":
+        _LOGGER.debug(
+            "Intercept: grid delivery limit step detected - proceeding regardless of current state"
+        )
+        return True
+    return False
+
+
 def _entities_already_match(
     shield: Any, expected_entities: Dict[str, str], params: Optional[Dict[str, Any]] = None
 ) -> bool:
@@ -124,11 +196,7 @@ def _entities_already_match(
     even if the mode is already 'limited' - the limit value itself needs
     to be applied. The step metadata in params helps identify this case.
     """
-    # For grid delivery limit step, always proceed (don't skip early)
-    if params and params.get("_grid_delivery_step") == "limit":
-        _LOGGER.debug(
-            "Intercept: grid delivery limit step detected - proceeding regardless of current state"
-        )
+    if _must_not_skip(params):
         return False
 
     for entity_id, expected_value in expected_entities.items():
@@ -211,41 +279,39 @@ async def _handle_split_box_mode(
     split_params = _split_box_mode_params(params)
     if not split_params:
         return False
-
-    mode_step = split_params[0]
-    app_step = split_params[1]
-
-    _LOGGER.info(
-        "[Box Mode] Splitting mode+toggles into ordered steps: "
-        "mode='%s' (step 1) → app='%s' (step 2)",
-        mode_step.get("mode"),
-        {k: v for k, v in app_step.items() if not k.startswith("_")},
+    await _queue_steps(
+        shield, "Box Mode", "_box_mode_step", split_params,
+        domain, service, original_call, blocking, context,
     )
-
-    _LOGGER.info("[Box Mode] Step 1/2: Setting main mode")
-    await intercept_service_call(
-        shield,
-        domain,
-        service,
-        {"params": mode_step},
-        original_call,
-        blocking,
-        context,
-    )
-
-    _LOGGER.info("[Box Mode] Step 2/2: Setting app toggles")
-    await intercept_service_call(
-        shield,
-        domain,
-        service,
-        {"params": app_step},
-        original_call,
-        blocking,
-        context,
-    )
-
-    _LOGGER.info("[Box Mode] Both ordered steps queued successfully")
     return True
+
+
+async def _queue_steps(
+    shield: Any,
+    label: str,
+    step_key: str,
+    steps: list[Dict[str, Any]],
+    domain: str,
+    service: str,
+    original_call: Any,
+    blocking: bool,
+    context: Optional[Context],
+) -> None:
+    total = len(steps)
+    for index, step_params in enumerate(steps, start=1):
+        _LOGGER.info(
+            "[%s] Step %s/%s: %s", label, index, total, step_params.get(step_key)
+        )
+        await intercept_service_call(
+            shield,
+            domain,
+            service,
+            {"params": step_params},
+            original_call,
+            blocking,
+            context,
+        )
+    _LOGGER.info("[%s] All %s ordered steps queued", label, total)
 
 
 async def _handle_duplicate(
@@ -374,6 +440,35 @@ async def _enqueue_or_run(
     )
 
 
+async def _handle_split_call(
+    shield: Any,
+    domain: str,
+    service: str,
+    params: Dict[str, Any],
+    original_call: Any,
+    blocking: bool,
+    context: Optional[Context],
+) -> bool:
+    """Queue a composite call as its ordered steps; False when it is a single step."""
+    service_name = f"{domain}.{service}"
+    if service_name == "oig_cloud.set_grid_delivery":
+        return await _handle_split_grid_delivery(
+            shield, domain, service, params, original_call, blocking, context
+        )
+    if service_name == SERVICE_SET_BOX_MODE:
+        return await _handle_split_box_mode(
+            shield, domain, service, params, original_call, blocking, context
+        )
+    export_steps = _split_export_params(service_name, params)
+    if not export_steps:
+        return False
+    await _queue_steps(
+        shield, "Battery Export", "_export_step", export_steps,
+        domain, service, original_call, blocking, context,
+    )
+    return True
+
+
 async def intercept_service_call(
     shield: Any,
     domain: str,
@@ -388,12 +483,7 @@ async def intercept_service_call(
     params = data["params"]
     trace_id = str(uuid.uuid4())[:8]
 
-    if service_name == "oig_cloud.set_grid_delivery" and await _handle_split_grid_delivery(
-        shield, domain, service, params, original_call, blocking, context
-    ):
-        return
-
-    if service_name == SERVICE_SET_BOX_MODE and await _handle_split_box_mode(
+    if await _handle_split_call(
         shield, domain, service, params, original_call, blocking, context
     ):
         return
@@ -499,6 +589,14 @@ async def intercept_service_call(
     )
 
 
+def _schedule_proxy_acceptance(shield: Any, params: Dict[str, Any]) -> None:
+    """Proxy write: check the box's acceptance as soon as its window ends."""
+    if params.get(WRITES_KEY):
+        from .queue import schedule_acceptance_check
+
+        schedule_acceptance_check(shield)
+
+
 async def start_call(
     shield: Any,
     service_name: str,
@@ -529,6 +627,8 @@ async def start_call(
         "called_at": datetime.now(),
         "power_monitor": power_monitor,
         "trace_id": resolved_trace_id,
+        # Kept so a timed-out local write can be retried through the cloud.
+        "call": (original_call, domain, service, blocking, context),
     }
 
     shield.running = service_name
@@ -575,6 +675,8 @@ async def start_call(
     await _refresh_coordinator_after_call(shield, service_name)
 
     shield._setup_state_listener()
+
+    _schedule_proxy_acceptance(shield, actual_params)
 
 
 async def safe_call_service(
@@ -710,10 +812,14 @@ def _capture_original_states(
     return original_states
 
 
+def _uses_power_monitor(service_name: str, data: Dict[str, Any]) -> bool:
+    return service_name == SERVICE_SET_BOX_MODE and not data.get("_await_readback")
+
+
 def _init_power_monitor(
     shield: Any, service_name: str, data: Dict[str, Any]
 ) -> Optional[Dict[str, Any]]:
-    if service_name != SERVICE_SET_BOX_MODE:
+    if not _uses_power_monitor(service_name, data):
         return None
     box_id = _resolve_box_id_for_power_monitor(shield)
     if not box_id:

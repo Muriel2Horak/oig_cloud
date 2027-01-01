@@ -8,7 +8,7 @@ import logging
 import re
 import time
 import voluptuous as vol
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -39,6 +39,7 @@ from .core.data_source import (
     DEFAULT_LOCAL_EVENT_DEBOUNCE_MS,
     DEFAULT_PROXY_STALE_MINUTES,
     DataSourceController,
+    get_configured_mode,
     get_data_source_state,
     init_data_source_state,
 )
@@ -55,6 +56,9 @@ from .config_deprecation import (
 )
 from .config.promote_defaults import promote_blank_enum_defaults
 from .shared.logging import is_telemetry_opted_out, resolve_no_telemetry
+
+if TYPE_CHECKING:
+    from .core.data_source import DataSourceState
 
 
 BalancingManager: Any = None
@@ -1299,12 +1303,42 @@ def _resolve_entry_box_id(entry: ConfigEntry, coordinator: OigCloudCoordinator |
     return None
 
 
+async def _init_mode_tracker(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: OigCloudCoordinator,
+    service_shield: Any,
+) -> None:
+    """Start the shield's mode transition tracker (mode_reaction_time).
+
+    It used to be created inside the cloud notification manager, which is
+    skipped when data are local; once startup waited for local telemetry
+    (no stale cloud fetch), the tracker never started and the reaction time
+    sensor stayed unknown. It depends only on the shield and the box id.
+    """
+    if not service_shield or getattr(service_shield, "mode_tracker", None):
+        return
+    device_id = _resolve_entry_box_id(entry, coordinator)
+    if not device_id:
+        _LOGGER.debug("Mode Transition Tracker: box id unknown, not started")
+        return
+    try:
+        from .shield.core import ModeTransitionTracker
+
+        service_shield.mode_tracker = ModeTransitionTracker(hass, device_id)
+        await service_shield.mode_tracker.async_setup()
+        # The reaction time sensor was added before this history arrived.
+        service_shield._notify_state_change()
+        _LOGGER.info("Mode Transition Tracker inicializován pro box %s", device_id)
+    except Exception as tracker_error:
+        _LOGGER.warning("Failed to initialize Mode Transition Tracker: %s", tracker_error)
+
+
 async def _init_notification_manager(
     hass: HomeAssistant,
     entry: ConfigEntry,
     coordinator: OigCloudCoordinator,
     session_manager: Any,
-    service_shield: Any,
 ) -> Any | None:
     enable_cloud_notifications = entry.options.get("enable_cloud_notifications", True)
     cloud_active = (
@@ -1340,22 +1374,6 @@ async def _init_notification_manager(
 
         manager.set_device_id(device_id)
         _LOGGER.debug("Set notification manager device_id to: %s", device_id)
-
-        if service_shield:
-            try:
-                from .shield.core import ModeTransitionTracker
-
-                service_shield.mode_tracker = ModeTransitionTracker(hass, device_id)
-                await service_shield.mode_tracker.async_setup()
-                # The reaction time sensor was added before this history arrived.
-                service_shield._notify_state_change()
-                _LOGGER.info(
-                    "Mode Transition Tracker inicializován pro box %s", device_id
-                )
-            except Exception as tracker_error:
-                _LOGGER.warning(
-                    "Failed to initialize Mode Transition Tracker: %s", tracker_error
-                )
 
         try:
             await manager.update_from_api()
@@ -1499,6 +1517,40 @@ async def _init_boiler_runtime(
     except Exception as err:
         _LOGGER.error("Failed to initialize Boiler runtime: %s", err)
         return None
+
+
+async def _init_ev_runtime(hass: HomeAssistant, entry: ConfigEntry) -> Any | None:
+    """The car's runtime: entities, learned profile, last plan (ev/runtime.py)."""
+    from .const import CONF_ENABLE_EV, KEY_EV_RUNTIME
+
+    if not entry.options.get(CONF_ENABLE_EV, False):
+        return None
+    try:
+        from .ev.runtime import EvRuntime
+
+        runtime = EvRuntime(hass, entry.entry_id, entry.options)
+        hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})[KEY_EV_RUNTIME] = runtime
+        # The profile reads statistics: start_background inside async_start,
+        # so setup does not wait for the database.
+        await runtime.async_start()
+        _LOGGER.info("EV runtime created for entry %s", entry.entry_id)
+        return runtime
+    except Exception as err:
+        _LOGGER.error("Failed to initialize EV runtime: %s", err)
+        return None
+
+
+async def _teardown_ev_runtime(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    from .const import KEY_EV_RUNTIME
+
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    runtime = entry_data.pop(KEY_EV_RUNTIME, None) if isinstance(entry_data, dict) else None
+    if runtime is None:
+        return
+    try:
+        await runtime.async_stop()
+    except Exception as err:
+        _LOGGER.debug("EV runtime stop failed: %s", err)
 
 
 async def _teardown_boiler_runtime(
@@ -1646,6 +1698,79 @@ async def _start_data_source_controller(
         return None
 
 
+# How often startup re-checks whether the proxy's MQTT entities have arrived.
+# It only bounds detection latency; the total wait is the startup_grace_seconds
+# option. One second keeps the wait at most a second longer than needed.
+_STARTUP_LOCAL_POLL_S = 1.0
+
+
+def _entry_still_loaded(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """False once the entry was unloaded (e.g. reload after saving options)."""
+    return entry.entry_id in hass.data.get(DOMAIN, {})
+
+
+async def _wait_for_local_telemetry(
+    hass: HomeAssistant, entry: ConfigEntry, state: DataSourceState
+) -> DataSourceState:
+    """Give the proxy's MQTT entities time to appear before falling back to cloud.
+
+    At HA startup the proxy entities are restored only after MQTT connects, a few
+    seconds after this integration starts. Evaluated that early, a local-mode entry
+    looks like cloud fallback, and fetching the cloud payload then publishes
+    whatever the portal last saw: on 2026-11-05 a stale "Home UPS" for 5-7 s after
+    every restart. Wait up to the startup_grace_seconds option for local data.
+    """
+    if state.effective_mode != DATA_SOURCE_CLOUD_ONLY:
+        return state
+    if get_configured_mode(entry) == DATA_SOURCE_CLOUD_ONLY:
+        return state
+
+    try:
+        timeout_s = float(entry.options.get("startup_grace_seconds", 30))
+    except (TypeError, ValueError):
+        timeout_s = 30.0
+
+    waited = 0.0
+    while waited < timeout_s:
+        await asyncio.sleep(_STARTUP_LOCAL_POLL_S)
+        waited += _STARTUP_LOCAL_POLL_S
+        if not _entry_still_loaded(hass, entry):
+            return state
+        state = init_data_source_state(hass, entry)
+        if state.effective_mode != DATA_SOURCE_CLOUD_ONLY:
+            _LOGGER.info(
+                "Background startup: local telemetry ready after %.0fs, skipping cloud refresh",
+                waited,
+            )
+            return state
+
+    _LOGGER.info(
+        "Background startup: no local telemetry within %.0fs (%s), using cloud",
+        timeout_s,
+        state.reason,
+    )
+    return state
+
+
+def _wire_balancing_forecast_sensor(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: OigCloudCoordinator,
+    balancing_manager: Any,
+) -> None:
+    forecast_sensors = hass.data[DOMAIN][entry.entry_id].get("battery_forecast_sensors")
+    if not isinstance(forecast_sensors, list) or not forecast_sensors:
+        return
+    try:
+        balancing_manager.set_forecast_sensor(forecast_sensors[0])
+        balancing_manager.set_coordinator(coordinator)
+    except Exception as err:
+        _LOGGER.debug(
+            "Deferred BalancingManager forecast sensor wiring failed: %s",
+            err,
+        )
+
+
 async def _complete_entry_startup(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -1656,7 +1781,12 @@ async def _complete_entry_startup(
     battery_prediction_enabled: bool,
 ) -> None:
     try:
-        state = get_data_source_state(hass, entry.entry_id)
+        state = await _wait_for_local_telemetry(
+            hass, entry, get_data_source_state(hass, entry.entry_id)
+        )
+        if not _entry_still_loaded(hass, entry):
+            _LOGGER.info("Background startup: entry %s was unloaded, stopping", entry.entry_id)
+            return
         should_check_cloud_now = state.effective_mode == DATA_SOURCE_CLOUD_ONLY
 
         if should_check_cloud_now:
@@ -1668,8 +1798,10 @@ async def _complete_entry_startup(
             else:
                 await coordinator.async_config_entry_first_refresh()
 
+        await _init_mode_tracker(hass, entry, coordinator, service_shield)
+
         notification_manager = await _init_notification_manager(
-            hass, entry, coordinator, session_manager, service_shield
+            hass, entry, coordinator, session_manager
         )
         hass.data[DOMAIN][entry.entry_id]["notification_manager"] = notification_manager
 
@@ -1678,18 +1810,7 @@ async def _complete_entry_startup(
         )
         hass.data[DOMAIN][entry.entry_id]["balancing_manager"] = balancing_manager
         if balancing_manager:
-            forecast_sensors = hass.data[DOMAIN][entry.entry_id].get(
-                "battery_forecast_sensors"
-            )
-            if isinstance(forecast_sensors, list) and forecast_sensors:
-                try:
-                    balancing_manager.set_forecast_sensor(forecast_sensors[0])
-                    balancing_manager.set_coordinator(coordinator)
-                except Exception as err:
-                    _LOGGER.debug(
-                        "Deferred BalancingManager forecast sensor wiring failed: %s",
-                        err,
-                    )
+            _wire_balancing_forecast_sensor(hass, entry, coordinator, balancing_manager)
 
         data_source_controller = await _start_data_source_controller(
             hass, entry, coordinator, telemetry_store
@@ -1840,6 +1961,7 @@ async def async_setup_entry(
         hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})["boiler_coordinator"] = boiler_coordinator
         boiler_runtime = await _init_boiler_runtime(hass, entry)
         _ = boiler_runtime
+        await _init_ev_runtime(hass, entry)
 
         # NOVÉ: Podmíněné nastavení dashboard podle konfigurace
         dashboard_enabled = entry.options.get(
@@ -2042,6 +2164,23 @@ async def _register_entry_services(
 
     # Setup entry-specific služeb s shield ochranou
     await async_setup_entry_services_with_shield(hass, entry, service_shield)
+    await _setup_battery_export(hass, entry)
+
+
+async def _setup_battery_export(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Own the battery export window of this entry (needed for its automatic end)."""
+    try:
+        box_id = entry.options.get("box_id")
+        if not (isinstance(box_id, str) and box_id.isdigit()):
+            return
+        from .control.battery_export import BatteryExportManager
+
+        manager = BatteryExportManager(hass, entry, box_id)
+        await manager.async_setup()
+        hass.data[DOMAIN].setdefault(entry.entry_id, {})["battery_export"] = manager
+        entry.async_on_unload(manager.unload)
+    except Exception as err:
+        _LOGGER.warning("Battery export manager setup failed: %s", err)
 
 
 def _register_api_endpoints(hass: HomeAssistant, boiler_coordinator: Any | None) -> None:
@@ -2166,6 +2305,7 @@ async def async_unload_entry(
                 _LOGGER.debug("DataSourceController stop failed: %s", err)
 
         await _teardown_boiler_runtime(hass, entry)
+        await _teardown_ev_runtime(hass, entry)
 
         boiler_coordinator = entry_data.get("boiler_coordinator")
         if boiler_coordinator and hasattr(boiler_coordinator, "async_shutdown"):

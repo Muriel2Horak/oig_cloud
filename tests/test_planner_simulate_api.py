@@ -219,9 +219,7 @@ def test_planner_simulate_config_overrides_applied():
     """config_overrides must win over default_config when building PlannerInputs."""
     defaults = planning_api._load_presets()["default_config"]
     inputs = planning_api._build_planner_inputs(
-        prices=[1.0, 1.0],
-        solar=[0.0, 0.0],
-        consumption=[0.1, 0.1],
+        planning_api._SimSeries(prices=[1.0, 1.0], solar=[0.0, 0.0], consumption=[0.1, 0.1]),
         soc_start_kwh=5.0,
         config_overrides={"max_capacity_kwh": 20.0, "hw_min_kwh": 4.0},
         defaults=defaults,

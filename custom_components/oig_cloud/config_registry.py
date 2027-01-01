@@ -53,6 +53,7 @@ class Field:
     optional: bool = False              # may be left blank
     entity_domain: Optional[str] = None  # render an entity picker for this domain
     hidden: bool = False                # excluded from /config_registry (FE never renders it)
+    max_len: int = 200                  # str fields: longer input is truncated
 
     def __post_init__(self) -> None:
         if not self.label:
@@ -95,7 +96,7 @@ def coerce_value(f: Field, raw: Any) -> Any:
     # str
     if not isinstance(raw, str):
         raise ValueError(f"{f.key}: expected string")
-    value = raw[:200]
+    value = raw[:f.max_len]
     if f.enum is not None and value not in f.enum:
         raise ValueError(f"{f.key}: must be one of {f.enum}")
     return value
@@ -311,6 +312,8 @@ _register(
     # A capability of the box, not of the boiler: it decides whether the control
     # panel offers the Home 5 and Home 6 toggles.
     Field("box_has_home56", "modules", bool, default=False, reload_on_change=True),
+    # The car's runtime is built at setup from these options (ev/runtime.py).
+    Field("enable_ev", "modules", bool, default=False, reload_on_change=True),
 )
 
 # --- section: battery -------------------------------------------------------
@@ -332,7 +335,7 @@ _register(
     # Part 2.2). The mode guard now defaults to the operator-selected five-minute
     # window; other promoted defaults retain their prior values.
     Field("mode_guard_minutes", "battery", int, default=5, min=5, max=120),
-    Field("box_floor_safety_margin_pct", "battery", float, default=2.0, min=0.0,
+    Field("box_floor_safety_margin_pct", "battery", float, default=4.0, min=0.0,
           max=10.0, step=0.5),
     Field("holding_soc_threshold_percent", "battery", float, default=97.0, min=90.0,
           max=100.0, step=0.5),
@@ -340,6 +343,24 @@ _register(
           max=10.0, step=0.1),
     Field("ups_opportunistic_charge_rate_kw", "battery", float, default=2.8, min=0.5,
           max=10.0, step=0.1),
+    # Planner actions remain opt-in. A small 0.10 CZK boundary charge discourages
+    # noisy bat_min changes; operators can tune it as proxy write cost is measured.
+    Field("battery_hold_planning", "battery", bool, default=False),
+    Field("battery_export_planning", "battery", bool, default=False),
+    Field("bat_min_change_cost_czk", "battery", float, default=0.1, min=0.0,
+          max=1000.0, step=0.1),
+    # Box readback was measured at 35–70 seconds; 120 seconds allows headroom.
+    Field("hold_readback_timeout_seconds", "battery", int, default=120, min=70,
+          max=600, step=1),
+    Field("hold_cooldown_minutes", "battery", int, default=60, min=0,
+          max=1440, step=1),
+    Field("hold_max_bat_min_writes_per_hour", "battery", int, default=4,
+          min=1, max=60, step=1),
+    # Full battery ahead of ČHMÚ warnings that may bring the grid down. Needs the
+    # enable_chmu_warnings module as its source.
+    Field("outage_reserve_enabled", "battery", bool, default=False),
+    Field("outage_reserve_level", "battery", str, default="orange",
+          enum=("orange", "yellow"), show_if=("outage_reserve_enabled", (True,))),
 )
 
 # --- section: solar ---------------------------------------------------------
@@ -379,7 +400,93 @@ _register(
           show_if_all=(("solar_forecast_provider", ("forecast_solar",)),)),
 )
 
+# --- section: battery — car and main breaker (planning.flex_loads) ---------
+_EV_ON = ("enable_ev", (True,))
+_register(
+    Field("ev_soc_entity", "battery", str, default="", entity_domain="sensor",
+          show_if=_EV_ON, reload_on_change=True),
+    Field("ev_plugged_entity", "battery", str, default="", entity_domain="binary_sensor",
+          optional=True, show_if=_EV_ON, reload_on_change=True),
+    Field("ev_charge_limit_entity", "battery", str, default="", entity_domain="number",
+          optional=True, show_if=_EV_ON, reload_on_change=True),
+    Field("ev_charge_limit_pct", "battery", float, default=100.0, min=10.0, max=100.0,
+          step=1.0, show_if=_EV_ON, reload_on_change=True),
+    Field("ev_charger_power_entity", "battery", str, default="", entity_domain="sensor",
+          optional=True, show_if=_EV_ON, reload_on_change=True),
+    Field("ev_connector_status_entity", "battery", str, default="", entity_domain="sensor",
+          optional=True, show_if=_EV_ON, reload_on_change=True),
+    Field("ev_charger_energy_entity", "battery", str, default="", entity_domain="sensor",
+          optional=True, show_if=_EV_ON),
+    Field("ev_notify_service", "battery", str, default="", optional=True, show_if=_EV_ON),
+    Field("ev_capacity_kwh", "battery", float, default=0.0, min=0.0, max=200.0, step=0.1,
+          show_if=_EV_ON, reload_on_change=True),
+    Field("ev_max_power_kw", "battery", float, default=11.0, min=1.0, max=22.0, step=0.1,
+          show_if=_EV_ON, reload_on_change=True),
+    Field("ev_min_power_kw", "battery", float, default=4.14, min=1.0, max=11.0, step=0.01,
+          show_if=_EV_ON, reload_on_change=True),
+    Field("ev_phases", "battery", int, default=3, min=1, max=3, show_if=_EV_ON,
+          reload_on_change=True),
+    Field("ev_target_mode", "battery", str, default="limit", enum=("limit", "need"),
+          show_if=_EV_ON, reload_on_change=True),
+    # Calendar, control and pre-heating: the car runtime reads these live
+    # from the entry options, no reload.
+    Field("ev_holidays", "battery", bool, default=True, show_if=_EV_ON),
+    Field("ev_trip_departure", "battery", str, default="07:00", show_if=_EV_ON),
+    Field("ev_control_mode", "battery", str, default="none", enum=("none", "wallbox", "car"),
+          show_if=_EV_ON),
+    Field("ev_switch_entity", "battery", str, default="", entity_domain="switch",
+          optional=True, show_if=_EV_ON),
+    Field("ev_switch_inverted", "battery", bool, default=False, show_if=_EV_ON),
+    Field("ev_current_control", "battery", bool, default=False, show_if=_EV_ON),
+    Field("ev_current_entity", "battery", str, default="", entity_domain="number",
+          optional=True, show_if=_EV_ON),
+    Field("ev_target_limit_pct", "battery", int, default=0, min=0, max=100, step=5, show_if=_EV_ON),
+    Field("ev_set_car_limit", "battery", bool, default=False, show_if=_EV_ON),
+    Field("ev_raise_limit_for_trip", "battery", bool, default=False, show_if=_EV_ON),
+    # Read every planner cycle and watchdog tick, no reload.
+    Field("ev_on_backup_circuit", "battery", bool, default=False, show_if=_EV_ON),
+    Field("ev_climate_when", "battery", str, default="off",
+          enum=("off", "cold", "always", "calendar"), show_if=_EV_ON),
+    Field("ev_climate_entity", "battery", str, default="", entity_domain="climate",
+          optional=True, show_if=_EV_ON),
+    Field("ev_climate_temp_c", "battery", float, default=22.0, min=16.0, max=28.0, step=0.5,
+          show_if=_EV_ON),
+    Field("ev_climate_minutes", "battery", int, default=20, min=5, max=60, show_if=_EV_ON),
+    Field("ev_climate_cold_c", "battery", float, default=5.0, min=-20.0, max=20.0, step=0.5,
+          show_if=_EV_ON),
+    Field("ev_outside_temp_entity", "battery", str, default="", entity_domain="sensor",
+          optional=True, show_if=_EV_ON),
+    Field("ev_climate_plugged_only", "battery", bool, default=True, show_if=_EV_ON),
+    Field("ev_window_heating_entity", "battery", str, default="", entity_domain="switch",
+          optional=True, show_if=_EV_ON),
+    Field("grid_breaker_a", "battery", float, default=25.0, min=0.0, max=100.0, step=1.0),
+    Field("grid_reserve_a", "battery", float, default=2.0, min=0.0, max=10.0, step=0.5),
+    Field("grid_phases", "battery", int, default=3, min=1, max=3),
+    Field("flex_priority", "battery", str, default="ev,boiler,battery",
+          enum=("ev,boiler,battery", "ev,battery,boiler", "boiler,ev,battery", "boiler,battery,ev", "battery,ev,boiler", "battery,boiler,ev")),
+    Field("flex_pv_battery_first", "battery", bool, default=True),
+    # Opt-in: replayed on real data it did not pay (see const.CONF_LIVE_LOAD_REPLAN).
+    # The backup-load listener starts at setup, so a change reloads the entry.
+    Field("live_load_replan", "battery", bool, default=False, reload_on_change=True),
+    # Consent to anonymous 15-minute energy slots (shared/energy_telemetry.py);
+    # the job starts at setup, so a change reloads the entry.
+    Field("share_energy_data", "battery", bool, default=False, reload_on_change=True),
+    # Spot price forecast beyond OTE's published prices (data/price_forecast.py),
+    # read every planner cycle: no reload needed.
+    Field("price_forecast_entity", "battery", str, default="", entity_domain="sensor",
+          optional=True),
+    # Off: replayed on real data, even a perfect 36-120 h forecast saved
+    # 2.1 CZK in nine days (docs/spot-price-forecast.md).
+    Field("price_forecast_mode", "battery", str, default="off",
+          enum=("off", "shadow", "on")),
+)
+
 # --- section: boiler --------------------------------------------------------
+# The boiler's circuit decides whether its heat is a battery load or a
+# grid-side load (planning.flex_glue); read every planner cycle, no reload.
+_register(
+    Field("boiler_on_backup_circuit", "boiler", bool, default=False),
+)
 # TRANSCRIBED 1:1 from _MODULE_CONFIG_FIELDS["boiler"]; reload_on_change=True on every field.
 _register(
     Field("boiler_volume_l", "boiler", float, default=None, min=30.0, max=1000.0,
@@ -392,6 +499,14 @@ _register(
           reload_on_change=True),
     Field("boiler_current_power_entity", "boiler", str, default="", reload_on_change=True,
           entity_domain="sensor", optional=True),
+    # Set by the HA config flow so far; listed so the dashboard can show and
+    # fill them (boiler entity discovery).
+    Field("boiler_heater_switch_entity", "boiler", str, default="", reload_on_change=True,
+          entity_domain="switch", optional=True),
+    Field("boiler_alt_heater_switch_entity", "boiler", str, default="", reload_on_change=True,
+          entity_domain="switch", optional=True),
+    Field("boiler_circulation_pump_switch_entity", "boiler", str, default="",
+          reload_on_change=True, entity_domain="switch", optional=True),
     Field("boiler_alt_energy_sensor", "boiler", str, default="", reload_on_change=True,
           entity_domain="sensor", optional=True),
     Field("boiler_alt_energy_daily", "boiler", bool, default=False, reload_on_change=True),
@@ -420,9 +535,14 @@ _register(
           reload_on_change=True),
     Field("boiler_circulation_run_minutes", "boiler", int, default=None, min=1, max=60,
           reload_on_change=True),
-    Field("boiler_circulation_max_runs_per_day", "boiler", int, default=None, min=1, max=20,
+    # Up to one run per half hour: runs follow every half hour with draws.
+    Field("boiler_circulation_max_runs_per_day", "boiler", int, default=None, min=1, max=48,
           reload_on_change=True),
     Field("boiler_circulation_min_gap_minutes", "boiler", int, default=None, min=10, max=480,
+          reload_on_change=True),
+    Field("boiler_circulation_presence_entity", "boiler", str, default="", entity_domain="zone",
+          optional=True, reload_on_change=True),
+    Field("boiler_circulation_min_draw_probability_pct", "boiler", int, default=10, min=1, max=100,
           reload_on_change=True),
     Field("boiler_legionella_interval_days", "boiler", int, default=None, min=0, max=30,
           reload_on_change=True),
@@ -446,6 +566,12 @@ _register(
         label="field.ai_consent_cross_provider_fallback.label",
         hint="field.ai_consent_cross_provider_fallback.hint",
     ),
+    # Up to 10 HA entities the owner chooses to share with the AI advisor
+    # (weather, temperatures, big loads). Stored as comma-separated entity ids
+    # so the registry/REST stay scalar; the advisor sends only name, state and
+    # unit — never the entity id.
+    Field("ai_extra_entities", "ai", str, default="", optional=True,
+          widget="entity_list", max_len=1000),
 )
 
 
@@ -596,6 +722,16 @@ _register(
     Field("vat_rate", "pricing", float, default=21.0, min=0.0, max=100.0),
 )
 
+# Distributor meter readings (grid_metering): a recorder statistic or energy
+# entity, e.g. `cez_pnd:<EAN>_consumption` from the ČEZ Distribuce PND
+# integration. Empty = OIG data only. Reload: they add or remove sensors.
+_register(
+    Field("grid_meter_import_statistic", "pricing", str, default="", optional=True,
+          reload_on_change=True),
+    Field("grid_meter_export_statistic", "pricing", str, default="", optional=True,
+          reload_on_change=True),
+)
+
 
 # --- section: basic ---------------------------------------------------------
 # OQ-6 resolution (PLAN2-RESOLUTIONS.md): enum is 3-value, including legacy
@@ -619,6 +755,23 @@ _register(
           step=1, scope="basic",
           show_if=("data_source_mode", ("local_only", "hybrid"))),
     Field("local_event_debounce_ms", "basic", int, default=300, min=0, max=5000,
+          step=1, scope="basic",
+          show_if=("data_source_mode", ("local_only", "hybrid"))),
+    # Box control through the OIG Proxy while the data source reads locally
+    # (control/proxy_control.py). 0 in the caps means "use the box's own limit":
+    # a_max_chrg for the charge current, the current p_max_feed_grid for export.
+    Field("control_via_proxy", "basic", bool, default=False, scope="basic",
+          show_if=("data_source_mode", ("local_only", "hybrid"))),
+    Field("proxy_max_charge_current_a", "basic", int, default=0, min=0,
+          step=1, scope="basic",
+          show_if=("data_source_mode", ("local_only", "hybrid"))),
+    Field("proxy_export_limit_w", "basic", int, default=0, min=0,
+          step=1, scope="basic",
+          show_if=("data_source_mode", ("local_only", "hybrid"))),
+    # Charge current written after each switch to Home UPS (also by the planner)
+    # while the proxy controls the box; the planner then assumes this current
+    # times the live battery voltage. 0 = the box's own reset value (50 A).
+    Field("proxy_ups_charge_current_a", "basic", int, default=0, min=0,
           step=1, scope="basic",
           show_if=("data_source_mode", ("local_only", "hybrid"))),
     Field("enable_dashboard", "basic", bool, default=False, scope="basic"),

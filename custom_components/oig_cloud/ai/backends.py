@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import time
 from typing import Any, Dict, Mapping, Sequence
 from urllib.parse import urlsplit
 
@@ -24,6 +26,8 @@ _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TIMEOUT_S = 30
 MAX_TEXT_RESPONSE_CHARS = 64_000
+GROQ_TEXT_ANSWER_TOKENS = 2000
+REQUEST_TOO_LARGE = "request_too_large"
 MAX_TEXT_RESPONSE_BYTES = 128_000
 
 # Provider is a CO-EQUAL choice (SCOPE-REVISION #8). Deliberately NO "recommended"
@@ -221,6 +225,62 @@ def _classify_http_status(status: int) -> str:
     return "invalid_response"
 
 
+def _text_failure_code(status: int) -> str:
+    return REQUEST_TOO_LARGE if status == 413 else _classify_http_status(status)
+
+
+_PROVIDER_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
+
+
+async def _provider_error_code(resp: Any) -> str:
+    """The provider's own short error code (e.g. model_decommissioned), or '-'.
+
+    Only the closed identifier is returned — never the message, which can
+    echo request content.
+    """
+    try:
+        body = await resp.json(content_type=None)
+    except Exception:  # noqa: BLE001 — diagnostics must never raise
+        return "-"
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return "-"
+    for key in ("code", "type"):
+        value = error.get(key)
+        if isinstance(value, str) and _PROVIDER_CODE.match(value):
+            return value
+    return "-"
+
+
+async def _provider_token_numbers(resp: Any) -> str:
+    """"limit=8000 requested=9120" from a provider's size refusal, or "-".
+
+    Only the two numbers leave the message, which can echo request content.
+    """
+    try:
+        body = await resp.json(content_type=None)
+        message = str(body["error"]["message"])
+    except Exception:  # noqa: BLE001 — diagnostics must never raise
+        return "-"
+    found = [
+        f"{name.lower()}={match.group(1)}"
+        for name in ("Limit", "Requested")
+        if (match := re.search(rf"\b{name}:? (\d{{1,9}})\b", message))
+    ]
+    return " ".join(found) or "-"
+
+
+async def _read_body(stream: Any, limit: int) -> bytes:
+    """The body up to ``limit`` bytes; one read() returns only what has arrived."""
+    body = b""
+    while len(body) < limit:
+        chunk = await stream.read(limit - len(body))
+        if not chunk:
+            break
+        body += chunk
+    return body
+
+
 def _validated_task(task: str) -> str:
     if not isinstance(task, str) or task not in ALLOWED_TASKS:
         raise ValueError("unknown AI task")
@@ -343,18 +403,21 @@ class OpenAiCompatBackend:
         raise AiBackendError(last_code or "provider_unreachable", len(self._models))
 
     async def async_generate_text(
-        self, system_prompt: str, user_message: str,
+        self, system_prompt: str, user_message: str | Sequence[str],
     ) -> str | None:
         """Text-output variant: no json_object, returns raw markdown.
 
         Mirrors async_generate_data model-chain walk but WITHOUT
         response_format=json_object. Groq qwen reasoning_effort=none is
         preserved. Returns None only when every model in the chain fails.
+        ``user_message`` can be several versions of one question, longest first:
+        a model that refuses one for its size gets the next.
         """
         if self._model_cache and self._entry_id and self._provider:
             cached = self._model_cache.get(self._entry_id, self._provider)
             if cached:
-                result, code = await self._try_model_text(
+                started = time.monotonic()
+                result, code = await self._try_model_lengths(
                     cached, system_prompt, user_message,
                 )
                 if code is None:
@@ -362,9 +425,14 @@ class OpenAiCompatBackend:
                         self._entry_id, self._provider, cached,
                     )
                     return result
+                _LOGGER.warning(
+                    "AI text: provider=%s cached model=%s failed code=%s after %.1fs",
+                    self._provider, cached, code, time.monotonic() - started,
+                )
 
         for model in self._models:
-            result, code = await self._try_model_text(
+            started = time.monotonic()
+            result, code = await self._try_model_lengths(
                 model, system_prompt, user_message,
             )
             if code is None:
@@ -373,7 +441,40 @@ class OpenAiCompatBackend:
                         self._entry_id, self._provider, model,
                     )
                 return result
+            # Closed code + timing only — never the key, prompt or body.
+            _LOGGER.warning(
+                "AI text: provider=%s model=%s failed code=%s after %.1fs",
+                self._provider, model, code, time.monotonic() - started,
+            )
         return None
+
+    def _groq_text_options(self, model: str) -> Dict[str, Any]:
+        """Groq's own request fields; a custom host must not receive them.
+
+        The free plan allows 8,000 tokens a minute and the room asked for the
+        answer counts, so it is stated. Reasoning is kept out of that room: qwen
+        can turn it off, gpt-oss only lower it.
+        """
+        if self._provider != "groq" or not _is_canonical_groq_endpoint(self._base_url):
+            return {}
+        options: Dict[str, Any] = {"max_completion_tokens": GROQ_TEXT_ANSWER_TOKENS}
+        if model.startswith("qwen"):
+            options["reasoning_effort"] = "none"
+        elif model.startswith("openai/gpt-oss"):
+            options["reasoning_effort"] = "low"
+        return options
+
+    async def _try_model_lengths(
+        self, model: str, system_prompt: str, user_message: str | Sequence[str],
+    ) -> tuple[str | None, str | None]:
+        """Ask one model, with the next shorter message while it is too large."""
+        messages = (user_message,) if isinstance(user_message, str) else tuple(user_message)
+        result: tuple[str | None, str | None] = (None, REQUEST_TOO_LARGE)
+        for message in messages:
+            result = await self._try_model_text(model, system_prompt, message)
+            if result[1] != REQUEST_TOO_LARGE:
+                break
+        return result
 
     async def _try_model_text(
         self, model: str, system_prompt: str, user_message: str,
@@ -387,24 +488,25 @@ class OpenAiCompatBackend:
             ],
             "temperature": 0,
         }
-        if (
-            self._provider == "groq"
-            and _is_canonical_groq_endpoint(self._base_url)
-            and model.startswith("qwen")
-        ):
-            payload["reasoning_effort"] = "none"
+        payload.update(self._groq_text_options(model))
         try:
             async with self._session.post(
                 f"{self._base_url}/chat/completions", headers=self._headers,
                 json=payload, timeout=DEFAULT_TIMEOUT_S,
             ) as resp:
                 if resp.status != 200:
-                    return None, _classify_http_status(resp.status)
+                    code = _text_failure_code(resp.status)
+                    _LOGGER.warning(
+                        "AI text: provider=%s model=%s http=%s provider_code=%s tokens=%s",
+                        self._provider, model, resp.status, await _provider_error_code(resp),
+                        await _provider_token_numbers(resp),
+                    )
+                    return None, code
                 try:
                     content_length = resp.headers.get("Content-Length")
                     if content_length is not None and int(content_length) > MAX_TEXT_RESPONSE_BYTES:
                         return None, "invalid_response"
-                    raw_body = await resp.content.read(MAX_TEXT_RESPONSE_BYTES + 1)
+                    raw_body = await _read_body(resp.content, MAX_TEXT_RESPONSE_BYTES + 1)
                     if len(raw_body) > MAX_TEXT_RESPONSE_BYTES:
                         return None, "invalid_response"
                     body = json.loads(raw_body)
@@ -419,7 +521,8 @@ class OpenAiCompatBackend:
                 and "</think>" in msg_content
             ):
                 msg_content = msg_content.split("</think>", 1)[1]
-            return msg_content, None
+            # A silent non-answer: let the next model try.
+            return (msg_content, None) if msg_content.strip() else (None, "invalid_response")
         except (asyncio.TimeoutError, TimeoutError):
             return None, "timeout"
         except (KeyError, TypeError):

@@ -7,10 +7,10 @@ import type { ModuleConfig } from '@/data/settings-data';
 const fetchOIGAPI = vi.hoisted(() => vi.fn());
 const getHassSyncMock = vi.hoisted(() => vi.fn());
 const loadFieldRegistryMock = vi.hoisted(() =>
-  vi.fn<[signal?: AbortSignal], Promise<FieldRegistry | null>>(),
+  vi.fn<(...args: [signal?: AbortSignal]) => Promise<FieldRegistry | null>>(),
 );
 const loadModuleConfigMock = vi.hoisted(() =>
-  vi.fn<[signal?: AbortSignal], Promise<ModuleConfig | null>>(),
+  vi.fn<(...args: [signal?: AbortSignal]) => Promise<ModuleConfig | null>>(),
 );
 const saveModuleConfigMock = vi.hoisted(() => vi.fn());
 
@@ -152,6 +152,7 @@ const MODULE_CONFIG: ModuleConfig = {
     boiler_circulation_run_minutes: 10,
     boiler_circulation_max_runs_per_day: 3,
     boiler_circulation_min_gap_minutes: 120,
+    boiler_circulation_min_draw_probability_pct: 10,
     boiler_legionella_interval_days: 0,
     boiler_legionella_target_temp_c: 60,
   },

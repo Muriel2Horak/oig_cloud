@@ -66,8 +66,9 @@ def _make_sensor(
             DOMAIN: {entry_id: entry_data},
         }
     )
-    sensor = SimpleNamespace(hass=hass, _hass=hass)
-    return sensor
+    # A boiler on the backup circuit: its grid heat is a load the battery feeds.
+    entry = SimpleNamespace(options={"boiler_on_backup_circuit": True})
+    return SimpleNamespace(hass=hass, _hass=hass, _config_entry=entry)
 
 
 _UTC = timezone.utc

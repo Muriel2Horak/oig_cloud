@@ -9,9 +9,15 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from ..ai.key_store import AiKeyStore
+from ..ai_eval.snapshot import split_entity_ids as _split_entity_csv
 from ..boiler.const import BATTERY_CYCLE_COST_CZK_PER_KWH
 from ..config_merge import merge_entry_options
 from ..config_registry import FIELD_REGISTRY, fields_for_section
+from .grid_meter import (
+    grid_meter_source_fields,
+    grid_meter_source_options,
+    validate_grid_meter_sources,
+)
 from .modules_validation import missing_dashboard_requirements, validate_modules_selection
 from .solar_key_store import (
     INITIAL_CREDENTIALS_TOKEN_FIELD,
@@ -327,7 +333,7 @@ class WizardMixin:
 
     @staticmethod
     def _map_distribution_fees(wizard_data: Dict[str, Any]) -> Dict[str, Any]:
-        backend_data: Dict[str, Any] = {}
+        backend_data: Dict[str, Any] = grid_meter_source_options(wizard_data)
         tariff_count = wizard_data.get("tariff_count", "single")
         backend_data["dual_tariff_enabled"] = tariff_count == "dual"
         backend_data["distribution_fee_vt_kwh"] = wizard_data.get(
@@ -1356,6 +1362,10 @@ Kliknutím na "Odeslat" spustíte průvodce.
                 "extended_scan_interval",
                 "local_proxy_stale_minutes",
                 "local_event_debounce_ms",
+                "control_via_proxy",
+                "proxy_max_charge_current_a",
+                "proxy_export_limit_w",
+                "proxy_ups_charge_current_a",
             )
         }
         values["data_source_mode"] = self._sanitize_data_source_mode(
@@ -1380,6 +1390,9 @@ Kliknutím na "Odeslat" spustíte průvodce.
             ("extended_scan_interval", "extended_interval_too_short", "extended_interval_too_long"),
             ("local_proxy_stale_minutes", "interval_too_short", "interval_too_long"),
             ("local_event_debounce_ms", "interval_too_short", "interval_too_long"),
+            ("proxy_max_charge_current_a", "interval_too_short", "interval_too_long"),
+            ("proxy_export_limit_w", "interval_too_short", "interval_too_long"),
+            ("proxy_ups_charge_current_a", "interval_too_short", "interval_too_long"),
         )
         for key, too_low, too_high in checks:
             field = basic[key]
@@ -1474,6 +1487,33 @@ Kliknutím na "Odeslat" spustíte průvodce.
                     default=defaults.get(
                         "local_event_debounce_ms",
                         basic["local_event_debounce_ms"].default,
+                    ),
+                ): int,
+                vol.Optional(
+                    "control_via_proxy",
+                    default=defaults.get(
+                        "control_via_proxy", basic["control_via_proxy"].default
+                    ),
+                ): bool,
+                vol.Optional(
+                    "proxy_max_charge_current_a",
+                    default=defaults.get(
+                        "proxy_max_charge_current_a",
+                        basic["proxy_max_charge_current_a"].default,
+                    ),
+                ): int,
+                vol.Optional(
+                    "proxy_export_limit_w",
+                    default=defaults.get(
+                        "proxy_export_limit_w",
+                        basic["proxy_export_limit_w"].default,
+                    ),
+                ): int,
+                vol.Optional(
+                    "proxy_ups_charge_current_a",
+                    default=defaults.get(
+                        "proxy_ups_charge_current_a",
+                        basic["proxy_ups_charge_current_a"].default,
                     ),
                 ): int,
                 vol.Optional("go_back", default=False): bool,
@@ -2284,6 +2324,7 @@ Kliknutím na "Odeslat" spustíte průvodce.
         if vat < 0 or vat > 30:
             errors["vat_rate"] = "invalid_vat"
 
+        errors.update(validate_grid_meter_sources(user_input))
         return errors
 
     def _validate_dual_tariff_distribution(
@@ -2395,6 +2436,7 @@ Kliknutím na "Odeslat" spustíte průvodce.
                 vol.Optional(
                     "vat_rate", default=defaults.get("vat_rate", 21.0)
                 ): vol.All(vol.Coerce(float), vol.Range(min=0.0, max=30.0)),
+                **grid_meter_source_fields(defaults),
                 vol.Optional("go_back", default=False): bool,
             }
         )
@@ -3621,6 +3663,10 @@ class OigCloudOptionsFlowHandler(WizardMixin, config_entries.OptionsFlow):
                     "ai_consent_cross_provider_fallback",
                     default=defaults.get("ai_consent_cross_provider_fallback", False),
                 ): bool,
+                vol.Optional(
+                    "ai_extra_entities",
+                    default=_split_entity_csv(defaults.get("ai_extra_entities")),
+                ): selector.EntitySelector(selector.EntitySelectorConfig(multiple=True)),
             }
         )
 
@@ -3639,6 +3685,9 @@ class OigCloudOptionsFlowHandler(WizardMixin, config_entries.OptionsFlow):
             values = dict(user_input)
             api_key = values.pop("ai_api_key", "")
             api_key = api_key.strip() if isinstance(api_key, str) else ""
+            values["ai_extra_entities"] = ",".join(
+                _split_entity_csv(values.get("ai_extra_entities"))
+            )
             fallback_provider = values.pop("ai_fallback_provider", "") or ""
             fallback_api_key = values.pop("ai_fallback_api_key", "")
             fallback_api_key = (

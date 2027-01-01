@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 import voluptuous as vol
@@ -542,3 +543,143 @@ async def test_groq_lookalike_hostname_gets_no_reasoning_effort_for_text():
     await backend.async_generate_text("system", "user")
 
     assert "reasoning_effort" not in session.calls[0][2]["json"]
+
+
+@pytest.mark.asyncio
+async def test_text_path_logs_each_failed_model_with_its_code_and_no_secret(caplog):
+    """Live 2026-11-05: the advisor got None three times with nothing in the
+    log — which model failed, and why, must be visible (never the key)."""
+    session = _Session(_Resp(429, {}))
+    backend = OpenAiCompatBackend(
+        session=session, base_url="https://api.groq.com/openai/v1",
+        api_key="gsk_SecretValue123", models=("m-one", "m-two"), provider="groq")
+    with caplog.at_level(logging.WARNING):
+        assert await backend.async_generate_text("system", "user") is None
+    text = caplog.text
+    assert "m-one" in text and "m-two" in text
+    assert "no_credits" in text or "rate" in text or "429" in text
+    assert "gsk_SecretValue123" not in text
+
+
+class _ErrResp:
+    def __init__(self, status, body):
+        self.status = status
+        self._body = body
+        self.headers = {}
+
+    async def json(self, **_kw):
+        return self._body
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return False
+
+
+@pytest.mark.asyncio
+async def test_text_failure_log_names_http_status_and_provider_error_code(caplog):
+    """invalid_response alone hid WHY the primary Groq model fails: the log
+    must carry the HTTP status and the provider's own error code."""
+    body = {"error": {"message": "The model `m-one` has been decommissioned. key gsk_Leak",
+                      "type": "invalid_request_error", "code": "model_decommissioned"}}
+    backend = OpenAiCompatBackend(
+        session=_Session(_ErrResp(400, body)), base_url="https://api.groq.com/openai/v1",
+        api_key="gsk_SecretValue123", models=("m-one",), provider="groq")
+    with caplog.at_level(logging.WARNING):
+        await backend.async_generate_text("system", "user")
+    assert "http=400" in caplog.text
+    assert "model_decommissioned" in caplog.text
+    assert "gsk_" not in caplog.text            # provider message is never logged
+
+
+@pytest.mark.asyncio
+async def test_text_failure_log_survives_a_junk_error_body(caplog):
+    backend = OpenAiCompatBackend(
+        session=_Session(_ErrResp(404, ["not", "a", "dict"])), base_url="https://api.groq.com/openai/v1",
+        api_key="gsk_x", models=("m-one",), provider="groq")
+    with caplog.at_level(logging.WARNING):
+        assert await backend.async_generate_text("system", "user") is None
+    assert "http=404" in caplog.text
+
+
+# 2027-01-01: Groq's free plan allows 8,000 tokens a minute and refused every
+# advisor request with 413, while the second model of the chain no longer existed.
+
+
+@pytest.mark.asyncio
+async def test_size_refusal_logs_the_two_numbers_and_nothing_else(caplog):
+    body = {"error": {"message": "Request too large for model `m-one` in organization `org_secret` on "
+                      "tokens per minute (TPM): Limit 8000, Requested 9120, please reduce",
+                      "type": "tokens", "code": "rate_limit_exceeded"}}
+    backend = OpenAiCompatBackend(
+        session=_Session(_ErrResp(413, body)), base_url=PROVIDERS["groq"]["base_url"],
+        api_key="gsk_x", models=("m-one",), provider="groq")
+    with caplog.at_level(logging.WARNING):
+        assert await backend.async_generate_text("system", "user") is None
+    assert "limit=8000 requested=9120" in caplog.text
+    assert "org_secret" not in caplog.text
+
+
+class _TextResp(_ErrResp):
+    def __init__(self, text):
+        super().__init__(200, None)
+        raw = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
+        # Like a network stream: a read returns only the part that has arrived.
+        parts = [raw[:25], raw[25:]]
+
+        async def read(_limit):
+            return parts.pop(0) if parts else b""
+
+        self.content = type("_Content", (), {"read": staticmethod(read)})()
+
+
+class _ByModel(_Session):
+    def __init__(self, responses):
+        super().__init__(None)
+        self._responses = responses
+
+    def post(self, url, **kw):
+        self.calls.append(kw["json"])
+        return self._responses[kw["json"]["model"]]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_answer_lets_the_next_model_try_and_the_answer_has_a_limit():
+    session = _ByModel({"qwen/a": _TextResp("  "), "openai/gpt-oss-20b": _TextResp("rada")})
+    backend = OpenAiCompatBackend(
+        session=session, base_url=PROVIDERS["groq"]["base_url"], api_key="gsk_x",
+        models=("qwen/a", "openai/gpt-oss-20b"), provider="groq")
+
+    assert await backend.async_generate_text("system", "user") == "rada"
+
+    assert [call["reasoning_effort"] for call in session.calls] == ["none", "low"]
+    assert all(0 < call["max_completion_tokens"] <= 2000 for call in session.calls)
+
+
+@pytest.mark.asyncio
+async def test_a_custom_host_gets_no_groq_fields():
+    session = _ByModel({"m": _TextResp("rada")})
+    backend = OpenAiCompatBackend(
+        session=session, base_url="https://example.test/v1", api_key="x",
+        models=("m",), provider="groq")
+
+    assert await backend.async_generate_text("system", "user") == "rada"
+    assert set(session.calls[0]) == {"model", "messages", "temperature"}
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_finds_the_question_too_long_gets_a_shorter_one():
+    class _Limited(_Session):
+        def post(self, url, **kw):
+            self.calls.append(kw["json"]["messages"][1]["content"])
+            fits = len(self.calls[-1]) < 20
+            return _TextResp("rada") if fits else _ErrResp(413, {"error": {"code": "rate_limit_exceeded"}})
+
+    session = _Limited(None)
+    backend = OpenAiCompatBackend(
+        session=session, base_url=PROVIDERS["groq"]["base_url"], api_key="gsk_x",
+        models=("qwen/a", "openai/gpt-oss-20b"), provider="groq")
+
+    assert await backend.async_generate_text("system", ["x" * 40, "x" * 30, "x" * 10, "x"]) == "rada"
+    assert [len(text) for text in session.calls] == [40, 30, 10]

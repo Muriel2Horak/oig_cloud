@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple, TypedDict
+from typing import Dict, List, Optional, Sequence, Set, Tuple, TypedDict
 
 from .types import (
     DEFAULT_CHARGE_EFFICIENCY,
@@ -46,6 +46,29 @@ class PlannerInputs:
     # Wear per kWh taken out of the battery (CZK/kWh). Fed from the battery cycle
     # cost option; 0 leaves wear out of the objective.
     battery_wear_czk_per_kwh: float = 0.0
+    # Per slot, may Home UPS charge from the grid here? False where the main
+    # breaker belongs to the car or the boiler (planning.flex_loads). None
+    # allows every slot. The hard minimum still wins: where Home 1 would end
+    # below it, UPS stays the legal action.
+    ups_allowed: Optional[List[bool]] = None
+    # Per slot, must the box be in Home UPS? True where the car on the box's
+    # backup output charges: in Home 1 the inverter would feed it from the
+    # battery and overload (ev.backup_guard). Wins over ups_allowed.
+    ups_required: Optional[List[bool]] = None
+    # Optimizer actions. Defaults to the historical Home 1 / Home UPS pair.
+    action_set: Set[str] = field(default_factory=lambda: {"discharge", "charge"})
+    # Maximum battery energy exported to the grid in one slot; solar export is
+    # still handled by the ordinary Home 1 physics.
+    export_kwh_per_slot: float = 0.0
+    # Cost each time the proxy changes bat_min into or out of HOLD.
+    bat_min_change_cost_czk: float = 0.0
+    # What the executor is doing before the first slot ("hold" while it holds a
+    # raised bat_min). None: no HOLD in progress.
+    current_battery_action: Optional[str] = None
+    # Energy wanted in the battery at the end of each interval (kWh, 0 = none),
+    # e.g. a full battery ahead of a storm. Unlike the planning minimum it may be
+    # out of reach; the plan then gets as close as the charge rate allows.
+    reserve_kwh: Optional[List[float]] = None
 
     @property
     def planning_min_kwh(self) -> float:
@@ -54,6 +77,13 @@ class PlannerInputs:
     @property
     def charge_rate_per_interval(self) -> float:
         return self.charge_rate_kw * (INTERVAL_MINUTES / 60.0)
+
+    def _optional_series(self) -> List[Optional[Sequence[object]]]:
+        return [self.export_prices, self.reserve_kwh, self.ups_allowed, self.ups_required]
+
+    def _optional_series_match(self, n_intervals: int) -> bool:
+        given = [s for s in self._optional_series() if s is not None]
+        return all(len(series) == n_intervals for series in given)
 
     def __post_init__(self) -> None:
         if self.max_capacity_kwh <= 0:
@@ -88,11 +118,24 @@ class PlannerInputs:
         if any(load < 0 for load in self.load_forecast):
             raise ValueError("Load forecast cannot be negative")
 
-        if self.export_prices is not None and len(self.export_prices) != n_intervals:
+        if not self._optional_series_match(n_intervals):
             raise ValueError("Forecast lengths must match intervals count")
 
         if not (0.0 <= self.battery_wear_czk_per_kwh < float("inf")):
             raise ValueError("Battery wear must be a finite, non-negative cost")
+
+        self._validate_actions()
+
+    def _validate_actions(self) -> None:
+        valid_actions = {"discharge", "charge", "hold", "export"}
+        if not self.action_set or not self.action_set <= valid_actions:
+            raise ValueError("Action set must contain valid battery actions")
+        if self.current_battery_action not in valid_actions | {None}:
+            raise ValueError("Current battery action must be a valid battery action")
+        if not (0.0 <= self.export_kwh_per_slot < float("inf")):
+            raise ValueError("Export limit must be finite and non-negative")
+        if not (0.0 <= self.bat_min_change_cost_czk < float("inf")):
+            raise ValueError("bat_min change cost must be finite and non-negative")
 
 
 @dataclass
@@ -107,6 +150,10 @@ class SimulatedState:
     grid_export_kwh: float
     cost_czk: float
     mode: int
+    # Action is distinct from box mode: hold/export/discharge all run Home 1.
+    battery_action: str = "discharge"
+    # Battery energy sold to the grid, excluding any PV surplus export.
+    battery_export_kwh: float = 0.0
 
 
 @dataclass

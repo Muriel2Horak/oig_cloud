@@ -179,7 +179,7 @@ async def test_async_update_adaptive_profiles_and_filters(monkeypatch):
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [{"battery_capacity_kwh": 4.0}],
     )
     monkeypatch.setattr(
@@ -270,7 +270,7 @@ async def test_async_update_skips_write_without_hass(monkeypatch):
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [{"battery_capacity_kwh": 4.0}],
     )
     monkeypatch.setattr(
@@ -352,7 +352,7 @@ async def test_async_update_warns_on_empty_spot_prices(monkeypatch):
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [],
     )
     monkeypatch.setattr(
@@ -461,7 +461,7 @@ async def test_async_update_tomorrow_profile_and_padding(monkeypatch):
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [{"battery_capacity_kwh": 4.0}],
     )
     monkeypatch.setattr(
@@ -555,7 +555,7 @@ async def test_async_update_load_forecast_exception_and_solar_error(monkeypatch)
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [{"battery_capacity_kwh": 4.0}],
     )
     monkeypatch.setattr(
@@ -734,7 +734,7 @@ async def test_async_update_truncates_horizon(monkeypatch):
     )
     monkeypatch.setattr(
         forecast_update_module,
-        "build_planner_timeline",
+        "build_action_timeline",
         lambda *_a, **_k: [{"battery_capacity_kwh": 4.0}],
     )
     monkeypatch.setattr(
