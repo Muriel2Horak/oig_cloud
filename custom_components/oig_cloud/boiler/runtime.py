@@ -3061,13 +3061,7 @@ class BoilerRuntime:
 
         now = dt_util.now()
         self._refresh_circulation_runs(now, config)
-        inside_run = False
-        for run_start, run_end, _label in self._circulation_runs:
-            if run_start <= now < run_end:
-                inside_run = True
-                break
-        if inside_run and not _someone_home(self.hass, config.get(CONF_BOILER_CIRCULATION_PRESENCE_ENTITY)):
-            inside_run = False  # nobody home: no warm loop needed
+        inside_run = self._circulation_wanted(now, config)
 
         if inside_run and not self._circulation_pump_on:
             success = await _async_actuate_circulation_pump(
@@ -3084,6 +3078,12 @@ class BoilerRuntime:
                 turn_on=False,
             )
             self._circulation_pump_on = False
+
+    def _circulation_wanted(self, now: datetime, config: dict[str, Any]) -> bool:
+        """Inside a run window with someone home (nobody home: no warm loop needed)."""
+        if not any(run_start <= now < run_end for run_start, run_end, _label in self._circulation_runs):
+            return False
+        return _someone_home(self.hass, config.get(CONF_BOILER_CIRCULATION_PRESENCE_ENTITY))
 
     def _refresh_circulation_runs(self, now: datetime, config: dict[str, Any]) -> None:
         """Rebuild the circulation schedule from the demand profile every cycle.

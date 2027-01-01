@@ -10,7 +10,7 @@ shows the best candidates with the reasons and the user confirms.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..ev.discovery import Candidate, EntityInfo, _float, _has
 
@@ -47,6 +47,10 @@ _MAIN = ("main_switch", "main", "hlavni", "power", "napajeni")
 _SOCKET = ("socket", "zasuvk", "plug", "outlet", "steckdose", "spinac", "switch_1", "relay", "rele")
 _NOT_WATER = ("outdoor", "outside", "venkov", "room", "pokoj", "obyvak", "cpu", "battery", "baterie", "inverter",
               "stridac", "chip", "board", "car", "auto", "weather", "pocasi", "floor", "podlah")
+_SWITCH_DOMAINS = ("switch", "input_boolean")
+
+# (applies, points, reason); a rule without a reason changes the score silently.
+_Rules = List[Tuple[bool, float, Optional[str]]]
 
 
 def _boiler_devices(entities: Iterable[EntityInfo]) -> set[str]:
@@ -76,108 +80,134 @@ def _water_temperature(e: EntityInfo) -> bool:
     return value is None or 0 <= value <= 100
 
 
-def _score(role: str, e: EntityInfo, boiler_device: bool) -> Optional[Candidate]:
+def _unit(e: EntityInfo) -> str:
+    return str(e.attributes.get("unit_of_measurement") or "")
+
+
+def _temperature_rules(e: EntityInfo, boiler_device: bool, *, top: bool) -> Optional[_Rules]:
     text = e.text
-    unit = str(e.attributes.get("unit_of_measurement") or "")
-    cls = e.attributes.get("device_class")
     named = _has(text, _BOILER)
-    reasons: List[str] = []
-    score = 0.0
-
-    def add(points: float, reason: str) -> None:
-        nonlocal score
-        score += points
-        reasons.append(reason)
-
-    if role in (ROLE_TEMP_TOP, ROLE_TEMP_BOTTOM):
-        if not _water_temperature(e) or _has(text, _NOT_WATER):
-            return None
-        if not (named or boiler_device):
-            return None
-        add(2, "class_temperature")
-        if named:
-            add(3, "name_boiler")
-        if boiler_device:
-            add(3, "device_boiler")
-        own, other = (_TOP, _BOTTOM) if role == ROLE_TEMP_TOP else (_BOTTOM, _TOP)
-        if _has(text, own):
-            add(3, "name_top" if role == ROLE_TEMP_TOP else "name_bottom")
-        elif _has(text, other):
-            score -= 4
-    elif role == ROLE_POWER:
-        if e.domain != "sensor" or unit not in ("W", "kW"):
-            return None
-        if not (named or boiler_device or _has(text, _HEATER)):
-            return None
-        if cls == "power":
-            add(1, "class_power")
-        if named:
-            add(3, "name_boiler")
-        if boiler_device:
-            add(3, "device_boiler")
-        if _has(text, _HEATER):
-            add(2, "name_heater")
-    elif role == ROLE_ALT_ENERGY:
-        if e.domain != "sensor" or unit not in ("kWh", "Wh", "MWh"):
-            return None
-        if not (named or boiler_device):
-            return None
-        add(1, "class_energy")
-        if named:
-            add(2, "name_boiler")
-        if boiler_device:
-            add(2, "device_boiler")
-        if _has(text, _ALT):
-            add(3, "name_alt")
-        else:
-            return None
-    elif role == ROLE_HEATER_SWITCH:
-        if e.domain not in ("switch", "input_boolean"):
-            return None
-        if _has(text, _CIRC) or _has(text, _PUMP) or _has(text, _ALT) or _has(text, _NOT_POWER_SWITCH):
-            return None
-        if not (named or boiler_device):
-            return None
-        if named:
-            add(3, "name_boiler")
-        if boiler_device:
-            add(3, "device_boiler")
-        if _has(text, _HEATER):
-            add(3, "name_heater")
-        if _has(text, _MAIN):
-            add(3, "name_main")
-    elif role == ROLE_ALT_SWITCH:
-        if e.domain not in ("switch", "input_boolean"):
-            return None
-        if _has(text, _NOT_POWER_SWITCH):
-            return None
-        if not _has(text, _ALT) or not (named or boiler_device):
-            return None
-        add(3, "name_alt")
-        if named:
-            add(2, "name_boiler")
-        if boiler_device:
-            add(2, "device_boiler")
-    elif role == ROLE_CIRCULATION:
-        if e.domain not in ("switch", "input_boolean"):
-            return None
-        if not _has(text, _CIRC) or _has(text, _NOT_POWER_SWITCH):
-            return None
-        add(4, "name_circulation")
-        if _has(text, _PUMP):
-            add(1, "name_pump")
-        if _has(text, _SOCKET):
-            add(1, "name_socket")
-        if named or boiler_device:
-            add(2, "device_boiler")
-    else:
+    if not _water_temperature(e) or _has(text, _NOT_WATER):
         return None
+    if not (named or boiler_device):
+        return None
+    own, other = (_TOP, _BOTTOM) if top else (_BOTTOM, _TOP)
+    own_position = _has(text, own)
+    return [
+        (True, 2, "class_temperature"),
+        (named, 3, "name_boiler"),
+        (boiler_device, 3, "device_boiler"),
+        (own_position, 3, "name_top" if top else "name_bottom"),
+        (not own_position and _has(text, other), -4, None),
+    ]
 
-    if str(e.state) in ("unavailable", "unknown"):
-        score -= 2
-        reasons.append("unavailable")
+
+def _temp_top_rules(e: EntityInfo, boiler_device: bool) -> Optional[_Rules]:
+    return _temperature_rules(e, boiler_device, top=True)
+
+
+def _temp_bottom_rules(e: EntityInfo, boiler_device: bool) -> Optional[_Rules]:
+    return _temperature_rules(e, boiler_device, top=False)
+
+
+def _power_rules(e: EntityInfo, boiler_device: bool) -> Optional[_Rules]:
+    text = e.text
+    named = _has(text, _BOILER)
+    heater = _has(text, _HEATER)
+    if e.domain != "sensor" or _unit(e) not in ("W", "kW"):
+        return None
+    if not (named or boiler_device or heater):
+        return None
+    return [
+        (e.attributes.get("device_class") == "power", 1, "class_power"),
+        (named, 3, "name_boiler"),
+        (boiler_device, 3, "device_boiler"),
+        (heater, 2, "name_heater"),
+    ]
+
+
+def _alt_energy_rules(e: EntityInfo, boiler_device: bool) -> Optional[_Rules]:
+    text = e.text
+    named = _has(text, _BOILER)
+    if e.domain != "sensor" or _unit(e) not in ("kWh", "Wh", "MWh"):
+        return None
+    if not (named or boiler_device) or not _has(text, _ALT):
+        return None
+    return [
+        (True, 1, "class_energy"),
+        (named, 2, "name_boiler"),
+        (boiler_device, 2, "device_boiler"),
+        (True, 3, "name_alt"),
+    ]
+
+
+def _heater_switch_rules(e: EntityInfo, boiler_device: bool) -> Optional[_Rules]:
+    text = e.text
+    named = _has(text, _BOILER)
+    if e.domain not in _SWITCH_DOMAINS:
+        return None
+    if _has(text, _CIRC) or _has(text, _PUMP) or _has(text, _ALT) or _has(text, _NOT_POWER_SWITCH):
+        return None
+    if not (named or boiler_device):
+        return None
+    return [
+        (named, 3, "name_boiler"),
+        (boiler_device, 3, "device_boiler"),
+        (_has(text, _HEATER), 3, "name_heater"),
+        (_has(text, _MAIN), 3, "name_main"),
+    ]
+
+
+def _alt_switch_rules(e: EntityInfo, boiler_device: bool) -> Optional[_Rules]:
+    text = e.text
+    named = _has(text, _BOILER)
+    if e.domain not in _SWITCH_DOMAINS or _has(text, _NOT_POWER_SWITCH):
+        return None
+    if not _has(text, _ALT) or not (named or boiler_device):
+        return None
+    return [
+        (True, 3, "name_alt"),
+        (named, 2, "name_boiler"),
+        (boiler_device, 2, "device_boiler"),
+    ]
+
+
+def _circulation_rules(e: EntityInfo, boiler_device: bool) -> Optional[_Rules]:
+    text = e.text
+    if e.domain not in _SWITCH_DOMAINS:
+        return None
+    if not _has(text, _CIRC) or _has(text, _NOT_POWER_SWITCH):
+        return None
+    return [
+        (True, 4, "name_circulation"),
+        (_has(text, _PUMP), 1, "name_pump"),
+        (_has(text, _SOCKET), 1, "name_socket"),
+        (_has(text, _BOILER) or boiler_device, 2, "device_boiler"),
+    ]
+
+
+_ROLE_RULES: Dict[str, Callable[[EntityInfo, bool], Optional[_Rules]]] = {
+    ROLE_TEMP_TOP: _temp_top_rules,
+    ROLE_TEMP_BOTTOM: _temp_bottom_rules,
+    ROLE_POWER: _power_rules,
+    ROLE_ALT_ENERGY: _alt_energy_rules,
+    ROLE_HEATER_SWITCH: _heater_switch_rules,
+    ROLE_ALT_SWITCH: _alt_switch_rules,
+    ROLE_CIRCULATION: _circulation_rules,
+}
+
+
+def _score(role: str, e: EntityInfo, boiler_device: bool) -> Optional[Candidate]:
+    role_rules = _ROLE_RULES.get(role)
+    rules = role_rules(e, boiler_device) if role_rules is not None else None
+    if rules is None:
+        return None
+    rules.append((str(e.state) in ("unavailable", "unknown"), -2, "unavailable"))
+    met = [(points, reason) for applies, points, reason in rules if applies]
+    score = sum((points for points, _ in met), 0.0)
     if score <= 0:
         return None
+    reasons = [reason for _, reason in met if reason is not None]
     return Candidate(e.entity_id, e.name or e.entity_id, e.device_name, score, reasons)
 
 

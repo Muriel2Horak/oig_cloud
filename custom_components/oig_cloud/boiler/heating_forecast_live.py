@@ -92,6 +92,18 @@ def _row_day(row: Mapping[str, Any]) -> Optional[date]:
     return None
 
 
+def _measured_heat_by_day(rows: Optional[Mapping[str, List[Any]]]) -> Dict[date, float]:
+    """Heat of all sources per local day; days without any heat are left out."""
+    measured: Dict[date, float] = {}
+    for entity_rows in (rows or {}).values():
+        for row in entity_rows or []:
+            day = _row_day(row)
+            total = row.get("state")
+            if day is not None and isinstance(total, (int, float)) and total > 0:
+                measured[day] = measured.get(day, 0.0) + float(total)
+    return measured
+
+
 async def async_refresh_draw_scale(
     hass: Any, runtime: Any, *, now: Optional[datetime] = None
 ) -> float:
@@ -115,13 +127,7 @@ async def async_refresh_draw_scale(
     except Exception as err:  # recorder busy or missing: keep the last factor
         _LOGGER.debug("Boiler draw calibration skipped: %s", err)
         return current
-    measured: Dict[date, float] = {}
-    for entity_rows in (rows or {}).values():
-        for row in entity_rows or []:
-            day = _row_day(row)
-            total = row.get("state")
-            if day is not None and isinstance(total, (int, float)) and total > 0:
-                measured[day] = measured.get(day, 0.0) + float(total)
+    measured = _measured_heat_by_day(rows)
     days = sorted(measured)
     try:
         target = float(config.get("boiler_target_temp_c", 60.0))

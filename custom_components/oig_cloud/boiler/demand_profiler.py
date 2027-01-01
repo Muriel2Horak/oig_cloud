@@ -326,6 +326,13 @@ def detect_draws(
 # Category helpers
 # ---------------------------------------------------------------------------
 
+def _is_weekend_like(dt: datetime) -> bool:
+    """Saturday, Sunday or a Czech public holiday."""
+    from ..ev.calendar import holiday_name
+
+    return dt.weekday() >= 5 or holiday_name(dt.date()) is not None
+
+
 def _get_day_category(dt: datetime) -> str:
     """Return workday|weekend × spring|summer|autumn|winter category.
 
@@ -333,9 +340,7 @@ def _get_day_category(dt: datetime) -> str:
     draw data (8-11/2026) the first draw on a holiday came at 7:15-7:45 like on
     a weekend (median 7:45), not at 6:30 like on a working day.
     """
-    from ..ev.calendar import holiday_name
-
-    is_weekend = dt.weekday() >= 5 or holiday_name(dt.date()) is not None
+    is_weekend = _is_weekend_like(dt)
     season = SEASON_MAP.get(dt.month, "spring")
     day_type = "weekend" if is_weekend else "workday"
     return f"{day_type}_{season}"
