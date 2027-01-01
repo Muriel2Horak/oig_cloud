@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -38,6 +38,9 @@ _SOC_GRID_STEP_KWH = 0.05
 _COST_TIE_EPS_CZK = 1e-6
 # Floating point slack on SoC comparisons, not a margin on the hard minimum.
 _ENERGY_EPS_KWH = 1e-9
+# What each kWh missing from the reserve costs per slot. Not a price: it only has
+# to beat every real price spread, so that the reserve is never traded for money.
+_RESERVE_SHORTFALL_CZK_PER_KWH = 100.0
 # What a mode change loses, from the existing transition table. Priced at the
 # slot's own price it comes to a few tenths of a crown per round trip: small
 # against a real price spread, enough to stop the plan chasing rounding.
@@ -59,6 +62,8 @@ REASON_HOLD_FOR_LATER = "PRICE_BAND_CONTINUATION"
 REASON_END_OF_HORIZON = "REACH_TARGET_SOC"
 REASON_SWITCH_NOT_WORTH_IT = "GAP_FILL"
 REASON_EV_ON_BACKUP = "EV_ON_BACKUP_CHARGING"
+# Not in the telemetry contract, which leaves an unknown reason out.
+REASON_OUTAGE_RESERVE = "OUTAGE_RESERVE"
 _FLOOR_REASONS = frozenset({REASON_FLOOR_RECOVERY, REASON_FLOOR_DEFENSE})
 
 _SwitchCost = Callable[[Optional[int], int, float], float]
@@ -467,6 +472,20 @@ def _ups_allowed(inputs: PlannerInputs, i: int) -> bool:
     return _ups_required(inputs, i) or inputs.ups_allowed is None or bool(inputs.ups_allowed[i])
 
 
+def _reserve_shortfall_cost(
+    inputs: PlannerInputs, i: int, new_soc: np.ndarray | float
+) -> np.ndarray | float:
+    """Penalty for ending slot ``i`` below the reserve wanted there."""
+    if inputs.reserve_kwh is None:
+        return 0.0
+    missing = np.maximum(0.0, inputs.reserve_kwh[i] - new_soc)
+    return _RESERVE_SHORTFALL_CZK_PER_KWH * missing
+
+
+def _reserve_wanted(inputs: PlannerInputs, i: int) -> bool:
+    return inputs.reserve_kwh is not None and inputs.reserve_kwh[i] > 0.0
+
+
 def _soc_grid(inputs: PlannerInputs, floor_kwh: float) -> np.ndarray:
     """SoC levels the backward pass evaluates; the hard minimum is one of them."""
     span = inputs.max_capacity_kwh - inputs.hw_min_kwh
@@ -480,11 +499,23 @@ def _enabled_actions(inputs: PlannerInputs) -> List[str]:
     return [action for action in _ACTIONS if action in inputs.action_set]
 
 
+def _skipped_in_home_1(inputs: PlannerInputs, i: int) -> Set[str]:
+    """What is not a Home 1 action of slot ``i``: charging, and HOLD for the reserve.
+
+    The box caps bat_min at 95 %, so HOLD lets a full battery sink there. Where
+    the reserve is wanted only UPS keeps it full; HOLD is for the slots whose
+    breaker belongs to the car or the boiler.
+    """
+    if _reserve_wanted(inputs, i) and _ups_allowed(inputs, i):
+        return {"charge", "hold"}
+    return {"charge"}
+
+
 def _home_actions(inputs: PlannerInputs, i: int, actions: List[str]) -> List[str]:
     """Box-mode Home 1 actions legal in slot ``i`` (none where UPS is required)."""
     if _ups_required(inputs, i):
         return []
-    return [action for action in actions if action != "charge"]
+    return [action for action in actions if action not in _skipped_in_home_1(inputs, i)]
 
 
 def _slot_action_curves(
@@ -512,6 +543,7 @@ def _slot_action_curves(
         value = _slot_cost(
             grid, new_soc, grid_import, grid_export, price, export_price, wear
         ) + np.interp(new_soc, grid, next_curves[action])
+        value = value + _reserve_shortfall_cost(inputs, i, new_soc)
         candidates[action] = np.where(legal, value, np.inf)
     if "charge" in actions:
         new_soc, grid_import, grid_export = _simulate_action_array(
@@ -520,6 +552,7 @@ def _slot_action_curves(
         value = _slot_cost(
             grid, new_soc, grid_import, grid_export, price, export_price, wear
         ) + np.interp(new_soc, grid, next_curves["charge"])
+        value = value + _reserve_shortfall_cost(inputs, i, new_soc)
         if not _ups_allowed(inputs, i):
             # Blocked for the breaker, except where Home 1 is illegal anyway.
             value = np.where(legal_home, np.inf, value)
@@ -636,6 +669,7 @@ def _forward_candidates(
         total = float(
             _slot_cost(soc, new_soc, grid_import, grid_export, price, export_price, wear)
             + np.interp(new_soc, grid, next_curves[action])
+            + _reserve_shortfall_cost(inputs, i, new_soc)
             + _transition_cost_for_inputs(previous, action, price, inputs, switch_cost)
         )
         return total, action, new_soc, grid_import
@@ -724,6 +758,27 @@ def _ups_slots(slots: List[_PlannedSlot]) -> Set[int]:
     return {i for i, slot in enumerate(slots) if slot.mode == _HOME_UPS}
 
 
+def _reserve_slots(slots: List[_PlannedSlot], inputs: PlannerInputs) -> Set[int]:
+    """UPS slots that keep the reserve, and those before it that only exist for it."""
+    if inputs.reserve_kwh is None:
+        return set()
+    without_reserve = _optimize_modes(
+        replace(inputs, reserve_kwh=None), inputs.planning_min_kwh
+    )
+    # Where the car needs UPS, the car is the reason.
+    ups = {i for i in _ups_slots(slots) if not _ups_required(inputs, i)}
+    keeping = {i for i in ups if inputs.reserve_kwh[i] > 0.0}
+    return keeping | (ups - _ups_slots(without_reserve))
+
+
+def _drop_reserve_penalties(slots: List[_PlannedSlot], inputs: PlannerInputs) -> None:
+    """Home 1's extra cost up to the end of the reserve is mostly the penalty,
+    not money anyone would pay, so it is not shown."""
+    wanted = [i for i, kwh in enumerate(inputs.reserve_kwh or []) if kwh > 0.0]
+    for slot in slots[: wanted[-1] + 1] if wanted else []:
+        slot.home1_extra_cost_czk = None
+
+
 def _ups_slot_reason(
     index: int,
     slot: _PlannedSlot,
@@ -797,6 +852,52 @@ def _served_moment(
     )
 
 
+def _reserve_moment(
+    block: List[int], slots: List[_PlannedSlot], reserve_kwh: List[float]
+) -> CriticalMoment:
+    """The first interval at or after the block that wants the reserve."""
+    first = block[0]
+    interval = next(
+        (i for i in range(first, len(slots)) if reserve_kwh[i] > 0.0), block[-1]
+    )
+    soc_before = slots[first].soc_before_kwh
+    return CriticalMoment(
+        type="OUTAGE_RESERVE",
+        interval=interval,
+        deficit_kwh=max(0.0, reserve_kwh[interval] - soc_before),
+        intervals_needed=len(block),
+        must_start_charging=first,
+        soc_kwh=soc_before,
+    )
+
+
+def _ups_reasons(slots: List[_PlannedSlot], inputs: PlannerInputs) -> Dict[int, str]:
+    """Why each UPS slot is in the plan."""
+    floor_kwh = inputs.planning_min_kwh
+    without_floor = _ups_slots(_optimize_modes(inputs, inputs.hw_min_kwh))
+    without_switch_cost = _ups_slots(
+        _optimize_modes(inputs, floor_kwh, switch_cost=_no_switch_cost)
+    )
+    lowest_later_soc = [float("inf")] * len(slots)
+    for i in range(len(slots) - 2, -1, -1):
+        lowest_later_soc[i] = min(lowest_later_soc[i + 1], slots[i + 1].soc_after_kwh)
+
+    reasons = {
+        i: _ups_slot_reason(
+            i,
+            slots[i],
+            without_floor,
+            without_switch_cost,
+            floor_kwh,
+            lowest_later_soc[i],
+            required=_ups_required(inputs, i),
+        )
+        for i in sorted(_ups_slots(slots))
+    }
+    reasons.update(dict.fromkeys(_reserve_slots(slots, inputs), REASON_OUTAGE_RESERVE))
+    return reasons
+
+
 def _ups_decisions(
     slots: List[_PlannedSlot],
     inputs: PlannerInputs,
@@ -809,28 +910,8 @@ def _ups_decisions(
     hold UPS for most of the horizon, and the recorder drops every attribute of
     a state above 16 KiB. ``charge_intervals`` still names each slot.
     """
-    floor_kwh = inputs.planning_min_kwh
-    without_floor = _ups_slots(_optimize_modes(inputs, inputs.hw_min_kwh))
-    without_switch_cost = _ups_slots(
-        _optimize_modes(inputs, floor_kwh, switch_cost=_no_switch_cost)
-    )
-    lowest_later_soc = [float("inf")] * len(slots)
-    for i in range(len(slots) - 2, -1, -1):
-        lowest_later_soc[i] = min(lowest_later_soc[i + 1], slots[i + 1].soc_after_kwh)
-
     blocks: List[Tuple[str, List[int]]] = []
-    for i, slot in enumerate(slots):
-        if slot.mode != _HOME_UPS:
-            continue
-        reason = _ups_slot_reason(
-            i,
-            slot,
-            without_floor,
-            without_switch_cost,
-            floor_kwh,
-            lowest_later_soc[i],
-            required=_ups_required(inputs, i),
-        )
+    for i, reason in _ups_reasons(slots, inputs).items():
         if blocks and blocks[-1][0] == reason and blocks[-1][1][-1] == i - 1:
             blocks[-1][1].append(i)
         else:
@@ -838,7 +919,11 @@ def _ups_decisions(
 
     decisions: List[Decision] = []
     for reason, block in blocks:
-        moment = _served_moment(reason, block, slots, inputs, baseline_moments)
+        moment = (
+            _reserve_moment(block, slots, inputs.reserve_kwh or [])
+            if reason == REASON_OUTAGE_RESERVE
+            else _served_moment(reason, block, slots, inputs, baseline_moments)
+        )
         first_slot, last_slot = slots[block[0]], slots[block[-1]]
         extra_cost = first_slot.home1_extra_cost_czk
         decisions.append(
@@ -906,6 +991,7 @@ def plan_battery_schedule(inputs: PlannerInputs) -> PlannerResult:
         baseline_states = simulate_home_i_detailed(inputs)
 
         slots = _optimize_modes(inputs, inputs.planning_min_kwh)
+        _drop_reserve_penalties(slots, inputs)
         modes = [slot.mode for slot in slots]
         actions = [slot.action for slot in slots]
         states = _simulate_with_actions(actions, inputs)

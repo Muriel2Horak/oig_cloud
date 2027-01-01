@@ -30,7 +30,7 @@ from ...shared.cloud_contract import (
     resolve_telemetry_device_id,
 )
 from ...shared.integration_version import async_load_integration_version
-from ...shared.logging import resolve_no_telemetry
+from ...shared.logging import is_telemetry_opted_out
 from ..data.adaptive_consumption import AdaptiveConsumptionHelper
 from ..data.house_load import backup_ev_power_entity
 from ..data.input import get_load_avg_for_timestamp, get_solar_for_timestamp
@@ -63,6 +63,7 @@ from .flex_glue import (
     coordinate_flex_loads,
 )
 from .flex_loads import FlexPlan
+from .outage_reserve import outage_warnings, reserve_per_slot
 
 _LOGGER = logging.getLogger(__name__)
 ISO_TZ_OFFSET = "+00:00"
@@ -239,7 +240,7 @@ async def _emit_planner_summary_event(
     entry = getattr(sensor, "_config_entry", None)
     if entry is None:
         return
-    if resolve_no_telemetry(entry):
+    if is_telemetry_opted_out(entry):
         return
 
     run_id = _build_planner_run_id(sensor, bucket_start)
@@ -1293,6 +1294,28 @@ def _battery_wear_czk_per_kwh(opts: Any) -> float:
     return wear if math.isfinite(wear) and wear >= 0 else DEFAULT_BOILER_BATTERY_CYCLE_COST
 
 
+def _outage_reserve(
+    sensor: Any, opts: Any, spot_prices: list[dict[str, Any]], max_capacity: float
+) -> tuple[list[float] | None, list[dict[str, Any]]]:
+    """Reserve per slot and the warnings behind it. Bad warning data must not
+    cost the plan: it is then made as if there were no warning."""
+    try:
+        warnings = outage_warnings(
+            opts,
+            getattr(getattr(sensor, "coordinator", None), "chmu_warning_data", None),
+            dt_util.now(),
+        )
+        return (
+            reserve_per_slot(warnings, spot_prices, max_capacity),
+            [warning.as_dict() for warning in warnings],
+        )
+    except Exception as err:
+        _LOGGER.warning(
+            "Outage reserve skipped, ČHMÚ data unusable: %s", err.__class__.__name__
+        )
+        return None, []
+
+
 def _with_slot_times(
     trace: list[dict[str, Any]], spot_prices: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -1541,6 +1564,9 @@ def _run_planner(
         # The box's own mode: leaving it costs a switch, so that a rerun on a
         # close call does not flip the box for nothing.
         get_current_mode = getattr(sensor, "_get_current_mode", None)
+        reserve_kwh, reserve_warnings = _outage_reserve(
+            sensor, opts, spot_prices, max_capacity
+        )
 
         planner_inputs = PlannerInputs(
             current_soc_kwh=current_capacity,
@@ -1563,11 +1589,13 @@ def _run_planner(
             export_kwh_per_slot=export_limit_w / 4000.0,
             bat_min_change_cost_czk=_bat_min_change_cost(opts),
             current_battery_action=_current_battery_action(sensor),
+            reserve_kwh=reserve_kwh,
         )
 
         result = plan_battery_schedule(planner_inputs)
         charging_metrics = dict(getattr(sensor, "_charging_metrics", {}) or {})
         charging_metrics.pop("planner_failure_class", None)
+        charging_metrics["outage_reserve_warnings"] = reserve_warnings
         charging_metrics["planner_decision_trace"] = _with_slot_times(
             build_planner_decision_trace(result.decisions, planner_inputs), spot_prices
         )

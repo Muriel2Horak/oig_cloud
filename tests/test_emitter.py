@@ -278,3 +278,48 @@ async def test_async_setup_entry_telemetry_ignores_legacy_mqtt_options(monkeypat
     assert started_publishers[0].host == TELEMETRY_MQTT_HOST
     assert started_publishers[0].port == TELEMETRY_MQTT_PORT
     assert started_publishers[0].topic_prefix == TELEMETRY_MQTT_PREFIX
+
+
+@pytest.mark.asyncio
+async def test_async_setup_entry_telemetry_does_not_connect_when_switched_off(
+    monkeypatch,
+):
+    constructed: list[object] = []
+
+    class FakePublisher:
+        def __init__(self, **_kwargs):
+            constructed.append(self)
+
+        async def async_start(self) -> bool:
+            raise AssertionError("a switched-off household must not connect")
+
+    emitter_module = load_emitter_module()
+    monkeypatch.setattr(emitter_module, "CloudMqttPublisher", FakePublisher)
+    hass = SimpleNamespace(data={DOMAIN: {"entry-1": {}}})
+    entry = _make_entry(no_telemetry=True)
+
+    state = await emitter_module.async_setup_entry_telemetry(hass, entry)
+
+    assert constructed == []
+    assert state["mqtt_publisher"] is None
+    assert state["mqtt_sink"] is None
+    assert hass.data[DOMAIN]["entry-1"]["telemetry_opted_out"] is True
+    assert await state["emitter"].emit_cloud_event(_build_planner_event()) is False
+
+
+@pytest.mark.asyncio
+async def test_async_setup_entry_telemetry_records_that_telemetry_is_on(monkeypatch):
+    class FakePublisher:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def async_start(self) -> bool:
+            return True
+
+    emitter_module = load_emitter_module()
+    monkeypatch.setattr(emitter_module, "CloudMqttPublisher", FakePublisher)
+    hass = SimpleNamespace(data={DOMAIN: {"entry-1": {}}})
+
+    await emitter_module.async_setup_entry_telemetry(hass, _make_entry())
+
+    assert hass.data[DOMAIN]["entry-1"]["telemetry_opted_out"] is False

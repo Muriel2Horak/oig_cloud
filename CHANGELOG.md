@@ -63,6 +63,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Setup and the first tick both armed the hourly AI timer, so every hour ran two AI calls.
 - A failed AI call is now logged with the model, HTTP status and the provider's error code.
 
+## [2.4.13] - 2026-12-31
+
+### Added
+- **Full battery ahead of ČHMÚ warnings that may bring the grid down.** A new battery setting,
+  off by default. For wind, thunderstorms, ice and heavy snow the planner charges to 100 % in the
+  cheapest hours left and keeps the battery full from two hours before the warning until it ends.
+  It answers orange and red warnings; yellow ones that concern the grid can be added.
+
+### Fixed
+- **Every ČHMÚ warning in the country was shown as local.** ČHMÚ sends district codes and no
+  geometry, and any code counted as a match. A warning is now local only when it was issued for
+  the district (ORP) the home lies in and for its altitude. The district is found from boundaries
+  bundled with the integration; the location is not sent anywhere.
+- A warning was lost when the same event started at the same hour in another district.
+
+## [2.4.12] - 2026-12-29
+
+### Fixed
+- **The telemetry connection did not come back after an interruption.** Since 2.4.1 the
+  MQTT library called the disconnect callback with one argument more than it accepted. The
+  error ended the library's network thread, so nothing tried to connect again, and the
+  integration still reported the connection as open. Only a restart of Home Assistant or of
+  the integration brought it back. The callback now accepts what the library passes in both of
+  its callback interfaces, "connected" is true only after the broker accepted the connection and
+  false as soon as it is lost, and the integration reconnects by itself. The pause between
+  attempts doubles up to two minutes and is randomised, so that many installations do not
+  return in the same second. Stopping the integration no longer waits for the network thread
+  on the Home Assistant event loop.
+- **The choice to turn telemetry off is honoured again.** With `no_telemetry` set in the
+  options (see docs/user/CONFIGURATION.md) the integration does not connect to the telemetry
+  broker and sends nothing. Changing the choice reloads the integration, so a restart of Home
+  Assistant is not needed. Nothing else is sent, and still without a name or password.
+
 ## [2.4.11] - 2026-11-05
 
 ### Fixed

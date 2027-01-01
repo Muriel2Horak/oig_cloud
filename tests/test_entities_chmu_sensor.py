@@ -703,3 +703,17 @@ async def test_fetch_warning_data_api_error_no_cache(monkeypatch):
 
     await sensor._fetch_warning_data()
     assert sensor._attr_available is False
+
+
+def test_data_stored_before_districts_are_fetched_again(monkeypatch):
+    sensor = OigCloudChmuSensor(
+        DummyCoordinator(), "chmu_warning_level", DummyConfigEntry({}), {}
+    )
+    monkeypatch.setattr("time.time", lambda: 1000.0)
+    sensor._last_api_call = 900.0
+
+    sensor._last_warning_data = {"local_warnings": []}
+    assert sensor._should_fetch_data() is True
+
+    sensor._last_warning_data = {"local_warnings": [], "district": None}
+    assert sensor._should_fetch_data() is False

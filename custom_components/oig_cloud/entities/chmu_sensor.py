@@ -166,15 +166,27 @@ class OigCloudChmuSensor(OigCloudSensor):
         except Exception as e:
             _LOGGER.warning("🌦️ Failed to save persistent data: %s", e)
 
+    def _last_usable_call(self) -> float:
+        """Čas stažení dat; 0, když je uložila verze do 2.4.12.
+
+        Ta brala jako místní výstrahy z celé republiky.
+        """
+        data = self._last_warning_data
+        if data is not None and "district" not in data:
+            return 0
+        return self._last_api_call
+
     def _should_fetch_data(self) -> bool:
         """Rozhodne zda je potřeba načíst nová data."""
         current_time = time.time()
 
-        # Pokud nemáme žádná data
-        if not self._last_api_call:
+        last_call = self._last_usable_call()
+
+        # Pokud nemáme žádná použitelná data
+        if not last_call:
             return True
 
-        time_since_last = current_time - self._last_api_call
+        time_since_last = current_time - last_call
 
         # Fetch pokud už uplynula hodina (3600 sekund)
         return time_since_last >= 3600
@@ -214,6 +226,7 @@ class OigCloudChmuSensor(OigCloudSensor):
             # Fetch data pomocí aiohttp session z HA
             session = aiohttp_client.async_get_clientsession(self.hass)
 
+            chmu_api.elevation = getattr(self.hass.config, "elevation", None)
             warning_data = await chmu_api.get_warnings(latitude, longitude, session)
 
             # Uložit data

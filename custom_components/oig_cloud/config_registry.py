@@ -356,6 +356,11 @@ _register(
           max=1440, step=1),
     Field("hold_max_bat_min_writes_per_hour", "battery", int, default=4,
           min=1, max=60, step=1),
+    # Full battery ahead of ČHMÚ warnings that may bring the grid down. Needs the
+    # enable_chmu_warnings module as its source.
+    Field("outage_reserve_enabled", "battery", bool, default=False),
+    Field("outage_reserve_level", "battery", str, default="orange",
+          enum=("orange", "yellow"), show_if=("outage_reserve_enabled", (True,))),
 )
 
 # --- section: solar ---------------------------------------------------------

@@ -16,6 +16,7 @@ from ..economic_planner import (
     REASON_FLOOR_DEFENSE,
     REASON_FLOOR_RECOVERY,
     REASON_HOLD_FOR_LATER,
+    REASON_OUTAGE_RESERVE,
     REASON_PRICE_SPREAD,
     REASON_SWITCH_NOT_WORTH_IT,
 )
@@ -37,6 +38,7 @@ _UPS_REASON_TEXTS: Dict[str, str] = {
     REASON_PRICE_SPREAD: "Nabíjení ze sítě, později bude elektřina dražší",
     REASON_END_OF_HORIZON: "Nabíjení ze sítě do zásoby, spotřebuje se až po konci plánu",
     REASON_HOLD_FOR_LATER: "Plná baterie čeká na dražší hodiny, spotřeba jde ze sítě",
+    REASON_OUTAGE_RESERVE: "Plná baterie kvůli výstraze ČHMÚ, hrozí výpadek elektřiny",
     REASON_SWITCH_NOT_WORTH_IT: "UPS zůstává, přepnutí by se nevyplatilo",
     REASON_EV_ON_BACKUP: "UPS kvůli nabíjení auta na záložním výstupu",
 }

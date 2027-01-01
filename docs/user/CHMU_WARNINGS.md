@@ -20,12 +20,29 @@ Typicky dostupné entity:
 Úrovně:
 
 - `0` – žádné varování
-- `1` – Minor (žluté)
-- `2` – Moderate (oranžové)
-- `3` – Severe (červené)
-- `4` – Extreme (fialové)
+- `1` – Minor (bez výstrahy, jen informace)
+- `2` – Moderate (žlutá)
+- `3` – Severe (oranžová)
+- `4` – Extreme (červená)
+
+## Plná baterie před výstrahou
+
+V nastavení baterie lze zapnout **Plná baterie před výstrahou ČHMÚ** (ve výchozím stavu vypnuto).
+Plánovač pak nabije baterii na 100 % v nejlevnějších hodinách, které do výstrahy zbývají, a od
+2 hodin před jejím začátkem do jejího konce z baterie nebere. Dům mezitím odebírá ze sítě a ze
+slunce. Když už nezbývá dost času, nabíjí hned naplno.
+
+- Počítá se vítr, bouřky, ledovka, námraza a silné sněžení. Vedra, mráz, déšť, povodně a požáry ne.
+- **Od jakého stupně:** výchozí je oranžová a červená. S volbou žluté se přidají i žluté výstrahy,
+  u kterých ČHMÚ samo zmiňuje energetiku nebo elektřinu.
+- Potřebuje zapnutý modul Výstrahy ČHMÚ, předpověď baterie a automatické přepínání režimů.
+- Výstrahy, se kterými plán počítá, jsou v atributu `outage_reserve_warnings` senzoru
+  `sensor.oig_<box_id>_battery_forecast`.
 
 ## Poznámky
 
 - Data se berou z veřejného ČHMÚ CAP feedu a jsou cacheovaná (typicky hodinová aktualizace).
+- Výstraha je lokální, když ji ČHMÚ vydalo pro obec s rozšířenou působností, ve které dům leží.
+  Hranice obcí (ČÚZK, RÚIAN, CC BY 4.0) jsou součástí integrace, poloha domu se nikam neposílá.
+  Výstrahy jen pro určitou nadmořskou výšku se řídí výškou nastavenou v Home Assistantu.
 - Lokální výstrahy vyžadují, aby integrace měla k dispozici rozumnou GPS polohu (např. z nastavení HA / Solar Forecast).

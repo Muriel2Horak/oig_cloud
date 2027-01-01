@@ -55,7 +55,7 @@ from .config_deprecation import (
     deprecation_status,
 )
 from .config.promote_defaults import promote_blank_enum_defaults
-from .shared.logging import resolve_no_telemetry
+from .shared.logging import is_telemetry_opted_out, resolve_no_telemetry
 
 if TYPE_CHECKING:
     from .core.data_source import DataSourceState
@@ -2432,6 +2432,22 @@ async def async_reload_entry(
     await async_setup_entry(target_hass, config_entry)
 
 
+def _reload_if_telemetry_choice_changed(
+    hass: HomeAssistant,
+    config_entry: config_entries.ConfigEntry,
+    hass_data: dict[str, Any],
+    new_options: dict[str, Any],
+) -> None:
+    """Reload the entry when the telemetry choice differs from the one in use."""
+    if new_options.get("_needs_reload"):
+        return  # that reload applies the choice as well
+    opted_out = is_telemetry_opted_out(config_entry)
+    if hass_data.get("telemetry_opted_out", opted_out) == opted_out:
+        return
+    _LOGGER.info("Telemetry choice changed, reloading entry to apply it")
+    hass.async_create_task(hass.config_entries.async_reload(config_entry.entry_id))
+
+
 async def async_update_options(
     hass: HomeAssistant, config_entry: config_entries.ConfigEntry
 ) -> None:
@@ -2479,6 +2495,8 @@ async def async_update_options(
         if not new_dashboard_enabled:
             await _remove_frontend_panel(hass, config_entry)
             _LOGGER.debug("Ensuring dashboard panel is not registered (disabled)")
+
+    _reload_if_telemetry_choice_changed(hass, config_entry, hass_data, new_options)
 
     # Pokud byla označena potřeba reload, proveď ho
     if new_options.get("_needs_reload"):

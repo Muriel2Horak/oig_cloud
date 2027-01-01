@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple, TypedDict
+from typing import Dict, List, Optional, Sequence, Set, Tuple, TypedDict
 
 from .types import (
     DEFAULT_CHARGE_EFFICIENCY,
@@ -65,6 +65,10 @@ class PlannerInputs:
     # What the executor is doing before the first slot ("hold" while it holds a
     # raised bat_min). None: no HOLD in progress.
     current_battery_action: Optional[str] = None
+    # Energy wanted in the battery at the end of each interval (kWh, 0 = none),
+    # e.g. a full battery ahead of a storm. Unlike the planning minimum it may be
+    # out of reach; the plan then gets as close as the charge rate allows.
+    reserve_kwh: Optional[List[float]] = None
 
     @property
     def planning_min_kwh(self) -> float:
@@ -73,6 +77,13 @@ class PlannerInputs:
     @property
     def charge_rate_per_interval(self) -> float:
         return self.charge_rate_kw * (INTERVAL_MINUTES / 60.0)
+
+    def _optional_series(self) -> List[Optional[Sequence[object]]]:
+        return [self.export_prices, self.reserve_kwh, self.ups_allowed, self.ups_required]
+
+    def _optional_series_match(self, n_intervals: int) -> bool:
+        given = [s for s in self._optional_series() if s is not None]
+        return all(len(series) == n_intervals for series in given)
 
     def __post_init__(self) -> None:
         if self.max_capacity_kwh <= 0:
@@ -107,13 +118,7 @@ class PlannerInputs:
         if any(load < 0 for load in self.load_forecast):
             raise ValueError("Load forecast cannot be negative")
 
-        if self.export_prices is not None and len(self.export_prices) != n_intervals:
-            raise ValueError("Forecast lengths must match intervals count")
-
-        if self.ups_allowed is not None and len(self.ups_allowed) != n_intervals:
-            raise ValueError("Forecast lengths must match intervals count")
-
-        if self.ups_required is not None and len(self.ups_required) != n_intervals:
+        if not self._optional_series_match(n_intervals):
             raise ValueError("Forecast lengths must match intervals count")
 
         if not (0.0 <= self.battery_wear_czk_per_kwh < float("inf")):
