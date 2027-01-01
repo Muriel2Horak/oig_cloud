@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.5.0] - 2026-11-05
+## [2.5.0] - 2027-01-01
 
 ### Added
 - **Box control through the OIG Proxy.** With the new option "Řídit přes OIG Proxy" on and the data
@@ -33,8 +33,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New services `battery_export` and `stop_battery_export` sell battery energy to the grid with a
   power limit. An export always ends: at its end time, at an HA restart (retried until the box
   reports it stopped) or when SoC reaches the minimum; the previous export limit is restored.
+- **Electric car charging plan.** Learns departures from the car's SoC statistics and charges in the
+  cheapest quarter-hours before them, sharing the main breaker with the boiler and the battery. Calendar
+  with Czech holidays, vacations and trips, charge now / charge by, charger switch and current control, the
+  car's own charge limit, heating before departure, and a new "Auto" dashboard tab with a discovery wizard.
+  When the car reports no SoC, the plan goes on from the charger's status and energy meter.
+- **Boiler heating forecast** (`sensor.oig_<box>_boiler_heating_forecast`), calibrated on measured heat,
+  hot-water circulation from the learned draw profile, and discovery of the boiler's entities.
+- **HOLD and export as planner actions** through the OIG Proxy, off by default. HOLD raises the box's
+  battery minimum to the current SoC; every write is read back and the configured minimum is restored
+  on failure, restart and unload.
+- **Grid energy and cost from the distributor's meter** (e.g. ČEZ PND statistics), with re-pricing of late
+  readings and deviation sensors.
+- Spot price forecast beyond the published prices (off by default), and an opt-in to share anonymous
+  15-minute energy data.
+- **Full battery ahead of ČHMÚ warnings that may bring the grid down.** A new battery setting,
+  off by default. For wind, thunderstorms, ice and heavy snow the planner charges to 100 % in the
+  cheapest hours left and keeps the battery full from two hours before the warning until it ends.
+  It answers orange and red warnings; yellow ones that concern the grid can be added.
 
 ### Changed
+- **A mode set by hand is kept** to the end of the next quarter-hour at least, instead of being
+  reverted by the planner within minutes.
+- The boiler counts as a load outside the backup circuit unless `boiler_on_backup_circuit` is on.
 - **The AI evaluation became a situation-aware advisor.** It used to speak only when the anomaly
   detector fired, saw two hours of plan, and mostly repeated phase-imbalance advice. It now gets a
   compact snapshot of the live system: the planner's mode blocks with grid charging, price and the
@@ -53,6 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Assistant app webviews still load the dashboard.
 
 ### Fixed
+- **Every ČHMÚ warning in the country was shown as local.** ČHMÚ sends district codes and no
+  geometry, and any code counted as a match. A warning is now local only when it was issued for
+  the district (ORP) the home lies in and for its altitude. The district is found from boundaries
+  bundled with the integration; the location is not sent anywhere.
+- A warning was lost when the same event started at the same hour in another district.
+- The planner's battery minimum is the configured one while the integration manages it in the box,
+  never its own temporary value read back.
+- The car on the backup output is no longer learned as house load.
 - After a Home Assistant restart the box mode sensor showed "Home UPS" for 5-7 s because the
   integration fetched stale cloud data before the proxy came up. In local mode it now waits for
   local telemetry (at most the existing startup grace period) before falling back to the cloud.
@@ -62,21 +91,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A grid jump inside a planned HOME UPS grid-charging slot is no longer reported as an anomaly.
 - Setup and the first tick both armed the hourly AI timer, so every hour ran two AI calls.
 - A failed AI call is now logged with the model, HTTP status and the provider's error code.
-
-## [2.4.13] - 2026-12-31
-
-### Added
-- **Full battery ahead of ČHMÚ warnings that may bring the grid down.** A new battery setting,
-  off by default. For wind, thunderstorms, ice and heavy snow the planner charges to 100 % in the
-  cheapest hours left and keeps the battery full from two hours before the warning until it ends.
-  It answers orange and red warnings; yellow ones that concern the grid can be added.
-
-### Fixed
-- **Every ČHMÚ warning in the country was shown as local.** ČHMÚ sends district codes and no
-  geometry, and any code counted as a match. A warning is now local only when it was issued for
-  the district (ORP) the home lies in and for its altitude. The district is found from boundaries
-  bundled with the integration; the location is not sent anywhere.
-- A warning was lost when the same event started at the same hour in another district.
 
 ## [2.4.12] - 2026-12-29
 

@@ -1,11 +1,58 @@
 # OIG Cloud pro Home Assistant - poznámky k vydání 2.5.0
 
-Verze 2.5.0 přináší dvě větší novinky. AI hodnocení na dashboardu radí konkrétní kroky s časem
-a úsporou v Kč. Kdo čte data z boxu lokálně přes OIG Proxy, může přes proxy box i ovládat, včetně
-nabíjecího proudu a prodeje z baterie do sítě. Obě funkce jsou dobrovolné: bez poskytovatele AI
-a bez zapnutého ovládání přes proxy se integrace chová jako dosud.
+Verze 2.5.0 plánuje vedle baterie i nabíjení elektroauta a ohřev bojleru, umí ovládat box lokálně přes
+OIG Proxy a před výstrahou ČHMÚ nabije baterii do plna. AI hodnocení radí konkrétní kroky s časem
+a úsporou v Kč.
+
+Nové funkce jsou ve výchozím stavu vypnuté. Po aktualizaci se bez zásahu změní jen to, co je v části
+„Co se změní hned“.
 
 ---
+
+## 🚗 **Nabíjení elektroauta**
+
+Na dashboardu je nová záložka **Auto**. Funguje s jakýmkoli autem a nabíječkou, které máte v Home
+Assistantu. Průvodce entity najde a vy je potvrdíte.
+
+- Z historie stavu baterie auta se plánovač naučí, kdy v který den odjíždíte. Nabíjí v nejlevnějších
+  čtvrthodinách před odjezdem a hlídá, aby auto, bojler a baterie dohromady nepřetížily hlavní jistič.
+- Kalendář zná české svátky, dovolenou i jednotlivé cesty. Tlačítka **Nabít ihned** a **Nabít do**
+  platí pro jednu jízdu.
+- Plánovač může spínat nabíječku, řídit její proud, nastavit v autě limit nabití a auto před odjezdem
+  vytopit. Když si auto po startu topení limit samo sníží, nastaví ho znovu.
+- Když auto přestane hlásit stav baterie, počítá se dál z údajů nabíječky. Po 30 minutách přijde upozornění,
+  volitelně i na telefon.
+- Když je nabíječka na zálohovaném výstupu boxu, auto se nabíjí jen v režimu Home UPS, aby nepřetížilo střídač.
+
+## 🔥 **Bojler**
+
+- Nový senzor předpovídá, kdy a kolik bude bojler topit. Plánovač s tím počítá, i když ohřev sám neřídí.
+- Cirkulace teplé vody se řídí podle naučeného odběru, svátky bere jako víkend a umí se ohlížet na to,
+  jestli je někdo doma.
+- Entity bojleru umí integrace najít a nabídnout k potvrzení.
+
+## ⛈️ **Plná baterie před výstrahou ČHMÚ**
+
+Nová volba v nastavení baterie. Plánovač před výstrahou nabije baterii na 100 % v nejlevnějších hodinách,
+které zbývají, a od dvou hodin před začátkem do konce výstrahy z ní nebere. Počítá se vítr, bouřky, ledovka,
+námraza a silné sněžení. Vybrat můžete jen oranžové a červené výstrahy, nebo i žluté, u kterých ČHMÚ
+zmiňuje energetiku nebo elektřinu.
+
+Funkce potřebuje zapnutý modul Výstrahy ČHMÚ, předpověď baterie a automatické přepínání režimů.
+Dům po dobu výstrahy kupuje proud ze sítě i v drahých hodinách, takže plná baterie něco stojí.
+
+## 🔋 **Držení baterie (jen přes OIG Proxy)**
+
+Plánovač umí baterii podržet na dražší hodiny i v Home 1: zvedne v boxu minimum baterie na její aktuální
+stav a dům mezitím jede ze sítě. Každou změnu ověří zpětným čtením. Když se neověří, držení na hodinu
+vypne a vrátí vaše minimum. Podobně umí naplánovat prodej z baterie do sítě, ten ale musí povolit
+distributor. Obě volby jsou ve výchozím stavu vypnuté.
+
+## 📊 **Data z elektroměru distributora**
+
+V Ceny → Distribuce a DPH můžete vybrat statistiku odběru a dodávky z elektroměru distributora, například
+z integrace ČEZ PND. Náklady a výnosy se pak počítají z ní. Hodiny, které ještě nedorazily, se berou
+z boxu a později se přepočítají. Nové senzory ukazují, o kolik se měření boxu od elektroměru liší.
 
 ## 🤖 **AI hodnocení s konkrétními doporučeními**
 
@@ -65,8 +112,23 @@ Přes proxy jdou i dvě věci, které cloud neumí:
   do sítě s nastaveným limitem výkonu. Prodej vždy skončí: v zadaný čas, při restartu Home Assistanta
   nebo když SoC klesne na minimum. Potom se vrátí původní limit přetoků.
 
+## 🔁 **Co se změní hned**
+
+- **Ruční přepnutí režimu vydrží.** Plánovač ho nevrátí za pár minut, drží nejméně 15 minut a nejdéle
+  do konce následující čtvrthodiny.
+- **Bojler se bere jako spotřebič na nezálohovaném okruhu.** Jeho ohřev ze sítě se nepřičítá k zátěži
+  baterie. Kdo ho má na zálohovaném výstupu boxu, zapne volbu v nastavení bojleru.
+- Místní výstraha ČHMÚ nejspíš ukáže nižší stupeň než dřív.
+- Plánovač si drží minimum baterie s malou rezervou nad hodnotou, při které box začne sám nabíjet ze sítě.
+
 ## 🔧 **Opravy**
 
+- Integrace ukazovala jako místní každou výstrahu ČHMÚ v republice. Teď vybere jen ty, které platí pro
+  obec s rozšířenou působností, ve které dům leží, a pro jeho nadmořskou výšku. Poloha se nikam neposílá.
+- Auto na zálohovaném výstupu se už nepočítá do běžné spotřeby domu, takže neplete předpověď.
+- Plánovač si bere minimum baterie z vašeho nastavení, když ho sám v boxu řídí. Dřív mohl svou vlastní
+  dočasnou hodnotu považovat za trvalé minimum.
+- Stav bypassu se při lokálním čtení bere přímo z boxu.
 - Po restartu Home Assistanta ukazoval senzor režimu boxu na 5-7 sekund „Home UPS“, přestože box
   byl v Home 1. Integrace si stihla stáhnout zastaralá data z cloudu dřív, než naběhla proxy.
   V lokálním režimu teď nejdřív počká na lokální data (nejdéle po dobu nastavené ochranné lhůty startu).
