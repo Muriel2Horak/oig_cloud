@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from custom_components.oig_cloud.boiler.discovery import discover_boiler
+import pytest
+
+from custom_components.oig_cloud.boiler.discovery import _score, discover_boiler
 from custom_components.oig_cloud.ev.discovery import EntityInfo
 
 
@@ -91,3 +93,51 @@ async def test_discover_endpoint_returns_candidates_and_current(monkeypatch):
     assert body["current"]["boiler_heater_switch_entity"] is None
     assert body["roles"]["boiler_heater_switch_entity"][0]["entity_id"] == "switch.bojler_dole_main_switch"
     assert (await OIGCloudBoilerDiscoverView().get(request, "999")).status == 404
+
+
+_C = {"unit_of_measurement": "°C", "device_class": "temperature"}
+
+
+@pytest.mark.parametrize(
+    ("role", "entity", "boiler_device", "expected"),
+    [
+        # thermometers: own position adds, the opposite one takes 4 off without a reason
+        ("boiler_temp_sensor_top", _e("sensor.bojler_horni", "55", **_C), True,
+         (11.0, ["class_temperature", "name_boiler", "device_boiler", "name_top"])),
+        ("boiler_temp_sensor_top", _e("sensor.bojler_dolni", "55", **_C), True,
+         (4.0, ["class_temperature", "name_boiler", "device_boiler"])),
+        ("boiler_temp_sensor_bottom", _e("sensor.bojler_dolni", "55", **_C), False,
+         (8.0, ["class_temperature", "name_boiler", "name_bottom"])),
+        ("boiler_temp_sensor_bottom", _e("sensor.bojler_horni", "unavailable", **_C), False, None),
+        ("boiler_temp_sensor_top", _e("sensor.teplota", "55", **_C), False, None),
+        # power
+        ("boiler_current_power_entity",
+         _e("sensor.bojler_patrona", "5", unit_of_measurement="W", device_class="power"), True,
+         (9.0, ["class_power", "name_boiler", "device_boiler", "name_heater"])),
+        ("boiler_current_power_entity", _e("sensor.patrona", "unknown", unit_of_measurement="kW"), False, None),
+        ("boiler_current_power_entity", _e("sensor.bojler", "5", unit_of_measurement="A"), True, None),
+        # alternative energy: only with a word for the alternative source
+        ("boiler_alt_energy_sensor", _e("sensor.bojler_plyn", "5", unit_of_measurement="kWh"), True,
+         (8.0, ["class_energy", "name_boiler", "device_boiler", "name_alt"])),
+        ("boiler_alt_energy_sensor", _e("sensor.bojler", "5", unit_of_measurement="kWh"), True, None),
+        # heater switch
+        ("boiler_heater_switch_entity", _e("switch.bojler_patrona_hlavni", "unavailable"), True,
+         (10.0, ["name_boiler", "device_boiler", "name_heater", "name_main", "unavailable"])),
+        ("boiler_heater_switch_entity", _e("switch.bojler_plyn", "on"), True, None),
+        # alternative switch
+        ("boiler_alt_heater_switch_entity", _e("switch.bojler_plyn", "on"), True,
+         (7.0, ["name_alt", "name_boiler", "device_boiler"])),
+        ("boiler_alt_heater_switch_entity", _e("switch.plyn", "on"), False, None),
+        ("boiler_alt_heater_switch_entity", _e("switch.bojler_plyn_eco", "on"), True, None),
+        # circulation
+        ("boiler_circulation_pump_switch_entity", _e("switch.cirkulace_cerpadlo_zasuvka", "on"), True,
+         (8.0, ["name_circulation", "name_pump", "name_socket", "device_boiler"])),
+        ("boiler_circulation_pump_switch_entity", _e("switch.cirkulace", "unknown"), False,
+         (2.0, ["name_circulation", "unavailable"])),
+        ("boiler_circulation_pump_switch_entity", _e("sensor.cirkulace", "on"), False, None),
+        ("some_other_role", _e("switch.bojler", "on"), True, None),
+    ],
+)
+def test_score_and_reasons_per_setting(role, entity, boiler_device, expected):
+    found = _score(role, entity, boiler_device)
+    assert (None if found is None else (found.score, found.reasons)) == expected

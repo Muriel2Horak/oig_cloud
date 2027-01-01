@@ -176,3 +176,46 @@ async def test_calibration_waits_for_the_demand_profile_before_settling():
     with patch.object(live, "async_fetch_daily_totals", AsyncMock(return_value=rows)):
         assert await live.async_refresh_draw_scale(hass, runtime, now=NOW) == 1.0
     assert getattr(runtime, "heating_draw_scale_at", None) is None
+
+
+async def test_calibration_skips_unusable_rows_and_a_bad_target():
+    # Rows without a day, a number or any heat do not count; rows of the same
+    # day add up; milliseconds, seconds and datetimes are all a day's start.
+    runtime = _runtime(
+        profiler=_Profiler({i: 0.03125 for i in range(96)}), config={"boiler_target_temp_c": "hot"}
+    )
+    runtime.box_id = "123"
+    days = [NOW - timedelta(days=k) for k in range(1, 8)]
+    rows = {
+        "sensor.oig_123_boiler_alt_energy": [{"start": d.timestamp() * 1000, "state": 6.0} for d in days],
+        "sensor.oig_123_boiler_fve_energy": [{"start": d, "state": 5.0} for d in days]
+        + [
+            {"start": None, "state": 50.0},
+            {"start": NOW - timedelta(days=9), "state": None},
+            {"start": NOW - timedelta(days=9), "state": "50"},
+            {"start": NOW - timedelta(days=9), "state": 0.0},
+        ],
+        "sensor.oig_123_boiler_grid_energy": None,
+    }
+    with patch.object(live, "async_fetch_daily_totals", AsyncMock(return_value=rows)):
+        with patch.object(live, "draw_scale", return_value=1.5) as scale:
+            assert await live.async_refresh_draw_scale(None, runtime, now=NOW) == 1.5
+    measured, model, loss = scale.call_args.args
+    assert measured == pytest.approx([11.0] * 7)
+    assert model == pytest.approx([3.0] * 7)
+    assert loss == pytest.approx(live.TANK_LOSS_W_PER_K * (60.0 - live.AMBIENT_TEMP_C) * 24 / 1000)
+    assert runtime.heating_draw_scale_at == NOW
+
+
+async def test_calibration_keeps_the_last_factor_without_statistics():
+    runtime = _runtime(profiler=_Profiler({i: 0.03125 for i in range(96)}))
+    runtime.heating_draw_scale = 1.3
+    fetch = AsyncMock(side_effect=RuntimeError("recorder busy"))
+    with patch.object(live, "async_fetch_daily_totals", fetch):
+        assert await live.async_refresh_draw_scale(None, runtime, now=NOW) == 1.3  # no box id
+        fetch.assert_not_awaited()
+        runtime.box_id = "123"
+        assert await live.async_refresh_draw_scale(None, runtime, now=NOW) == 1.3
+        fetch.side_effect, fetch.return_value = None, None
+        assert await live.async_refresh_draw_scale(None, runtime, now=NOW) == 1.3
+    assert getattr(runtime, "heating_draw_scale_at", None) is None
