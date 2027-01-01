@@ -99,6 +99,49 @@ function renderDiffHint(f: FieldDef, ctx: FieldPresenterContext): TemplateResult
   return html`<span class="diff-hint" data-testid="diff-hint">Bylo: ${oldText} → Nyní: ${newText}</span>`;
 }
 
+/** entity_list — several entities stored as comma-separated ids (AI extra sensors) */
+function renderEntityListField(f: FieldDef, ctx: FieldPresenterContext): TemplateResult {
+  const { value: raw, onChange, entityCatalog } = ctx;
+  const ids = String(raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const write = (next: string[]) => onChange(next.join(','));
+  return html`
+      <div class="row">
+        ${renderLabel(f)}
+        <div class="row-control entity-list">
+          ${ids.map((id) => html`
+            <span class="entity-chip" data-testid="entity-chip" title=${id}>
+              ${resolveDisplayName(id, entityCatalog)}
+              <button type="button" aria-label="Odebrat"
+                @click=${() => write(ids.filter((x) => x !== id))}>✕</button>
+            </span>`)}
+          ${ids.length < ENTITY_LIST_MAX ? html`
+            <oig-entity-picker
+              .value=${''}
+              .domain=${''}
+              .optional=${true}
+              .entities=${entityCatalog}
+              placeholder="přidat entitu…"
+              @entity-change=${(e: CustomEvent) => {
+                const picked = String(e.detail?.value ?? '');
+                const picker = e.target as { value?: string } | null;
+                if (picker) picker.value = '';
+                if (picked && !ids.includes(picked)) write([...ids, picked]);
+              }}
+            ></oig-entity-picker>` : nothing}
+        </div>
+        ${renderDiffHint(f, ctx)}
+      </div>`;
+}
+
+function textPlaceholder(f: FieldDef, isSecret: boolean, ctx: FieldPresenterContext): string {
+  if (!isSecret) return f.optional ? 'nevyplněno' : '';
+  if (!ctx.secretSet) return 'nenastaveno';
+  // Revealed-to-edit (wizard, after "Změnit") vs. the original
+  // always-input surface (settings tab, no reveal flow) — same
+  // set-but-unedited fact, different phrasing per surface.
+  return ctx.onRevealSecret ? '(zadejte novou hodnotu)' : '••••• (nastaveno)';
+}
+
 export function renderFieldPresenter(f: FieldDef, ctx: FieldPresenterContext): TemplateResult {
   const { value: raw, dirty, secretSet, onChange, entityCatalog, disabled } = ctx;
 
@@ -152,38 +195,7 @@ export function renderFieldPresenter(f: FieldDef, ctx: FieldPresenterContext): T
       </div>`;
   }
 
-  // entity_list — several entities stored as comma-separated ids (AI extra sensors)
-  if (f.type === 'entity_list') {
-    const ids = String(raw ?? '').split(',').map((s) => s.trim()).filter(Boolean);
-    const write = (next: string[]) => onChange(next.join(','));
-    return html`
-      <div class="row">
-        ${renderLabel(f)}
-        <div class="row-control entity-list">
-          ${ids.map((id) => html`
-            <span class="entity-chip" data-testid="entity-chip" title=${id}>
-              ${resolveDisplayName(id, entityCatalog)}
-              <button type="button" aria-label="Odebrat"
-                @click=${() => write(ids.filter((x) => x !== id))}>✕</button>
-            </span>`)}
-          ${ids.length < ENTITY_LIST_MAX ? html`
-            <oig-entity-picker
-              .value=${''}
-              .domain=${''}
-              .optional=${true}
-              .entities=${entityCatalog}
-              placeholder="přidat entitu…"
-              @entity-change=${(e: CustomEvent) => {
-                const picked = String(e.detail?.value ?? '');
-                const picker = e.target as { value?: string } | null;
-                if (picker) picker.value = '';
-                if (picked && !ids.includes(picked)) write([...ids, picked]);
-              }}
-            ></oig-entity-picker>` : nothing}
-        </div>
-        ${renderDiffHint(f, ctx)}
-      </div>`;
-  }
+  if (f.type === 'entity_list') return renderEntityListField(f, ctx);
 
   // text — may be entity field or plain text / secret
   if (f.entity) {
@@ -228,14 +240,7 @@ export function renderFieldPresenter(f: FieldDef, ctx: FieldPresenterContext): T
   }
 
   const val = isSecret ? '' : String(raw ?? '');
-  const placeholder = isSecret
-    ? (secretSet
-        // Revealed-to-edit (wizard, after "Změnit") vs. the original
-        // always-input surface (settings tab, no reveal flow) — same
-        // set-but-unedited fact, different phrasing per surface.
-        ? (ctx.onRevealSecret ? '(zadejte novou hodnotu)' : '••••• (nastaveno)')
-        : 'nenastaveno')
-    : (f.optional ? 'nevyplněno' : '');
+  const placeholder = textPlaceholder(f, isSecret, ctx);
   return html`
     <div class="row">
       ${renderLabel(f)}

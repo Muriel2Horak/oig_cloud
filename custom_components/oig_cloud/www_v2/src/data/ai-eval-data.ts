@@ -40,6 +40,12 @@ export const EMPTY_AI_EVAL: AiEvalData = {
   generatedAt: null,
 };
 
+/** No content means a quiet hour; otherwise the sensor says whether it is calm advice. */
+function evalStatus(hasContent: boolean, sensorStatus: unknown): AiEvalData['status'] {
+  if (!hasContent) return 'ok';
+  return sensorStatus === 'advice' ? 'advice' : 'attention';
+}
+
 export function extractAiEvalData(states: Record<string, any>, boxId: string): AiEvalData {
   if (!boxId) return EMPTY_AI_EVAL;
 
@@ -64,14 +70,10 @@ export function extractAiEvalData(states: Record<string, any>, boxId: string): A
   // hour had anything worth reporting. No report means a quiet, healthy hour
   // (green), NOT "unavailable".
   const hasContent = report !== null || reportFakta !== null || reportLidsky !== null;
-  let status: AiEvalData['status'] = 'ok';
-  if (hasContent) {
-    status = attrs.status === 'advice' ? 'advice' : 'attention';
-  }
 
   return {
     available: true,
-    status,
+    status: evalStatus(hasContent, attrs.status),
     reportFakta,
     reportLidsky,
     ledger,

@@ -62,6 +62,55 @@ function dayChip(day: EvDay): { time: string; tag: string; tone: string } {
   return { time, tag: '', tone: '' };
 }
 
+function plugLabel(pluggedIn: boolean | null | undefined): string {
+  if (pluggedIn === false) return 'odpojeno';
+  return pluggedIn ? 'připojeno' : 'auto';
+}
+
+/** Hours between two labels under the price strip, so they do not overlap. */
+function hourLabelStep(hours: number): number {
+  if (hours > 48) return 12;
+  if (hours > 24) return 6;
+  return hours > 12 ? 3 : 1;
+}
+
+/** Heating before departure as the select shows it: on, off, or by the settings. */
+function preconditionChoice(precondition: boolean | null): string {
+  if (precondition === true) return 'yes';
+  return precondition === false ? 'no' : 'auto';
+}
+
+function preconditionValue(choice: string): boolean | null {
+  if (choice === 'yes') return true;
+  return choice === 'no' ? false : null;
+}
+
+function dayLabel(index: number, date: string): string {
+  if (index === 0) return 'Dnes';
+  return index === 1 ? 'Zítra' : dayTitle(date);
+}
+
+/** Why the wizard shows this entity: it is configured, or how it was found. */
+function choiceReason(value: string, configured: string | null | undefined, reasons: string[] | undefined): string {
+  if (value && value === configured) return 'nastaveno';
+  return reasons ? `návrh: ${reasonText(reasons)}` : '';
+}
+
+function renderSocTarget(soc: number, target: number) {
+  return html`<span class="muted">${soc >= target ? 'limit nabíjení' : 'cíl'} ${Math.round(target)} %</span>`;
+}
+
+function renderSocBar(soc: number, target: number | null | undefined) {
+  return html`
+              <div class="soc" aria-label="Nabití ${Math.round(soc)} %, cíl ${target != null ? Math.round(target) : '—'} %">
+                <div class="soc-track">
+                  <div class="soc-fill" style="width:${Math.max(0, Math.min(100, soc))}%"></div>
+                  ${target != null ? html`<div class="soc-target" style="left:calc(${Math.max(0, Math.min(100, target))}% - 1px)"></div>` : nothing}
+                </div>
+                <div class="soc-labels"><span><strong>${Math.round(soc)} %</strong> teď</span>${target != null ? renderSocTarget(soc, target) : nothing}</div>
+              </div>`;
+}
+
 @customElement('oig-ev-tab')
 export class OigEvTab extends LitElement {
   @property({ type: Object }) data: EvData | null = null;
@@ -265,17 +314,10 @@ export class OigEvTab extends LitElement {
       <section class="card" data-testid="ev-hero">
         <div class="hero">
           <div class="hero-main">
-            <span class="pill tone-${head.tone}">${data.car?.plugged_in === false ? 'odpojeno' : data.car?.plugged_in ? 'připojeno' : 'auto'}</span>
+            <span class="pill tone-${head.tone}">${plugLabel(data.car?.plugged_in)}</span>
             <div class="title" data-testid="ev-status">${head.title}</div>
             <div class="muted">${head.detail}</div>
-            ${soc != null ? html`
-              <div class="soc" aria-label="Nabití ${Math.round(soc)} %, cíl ${target != null ? Math.round(target) : '—'} %">
-                <div class="soc-track">
-                  <div class="soc-fill" style="width:${Math.max(0, Math.min(100, soc))}%"></div>
-                  ${target != null ? html`<div class="soc-target" style="left:calc(${Math.max(0, Math.min(100, target))}% - 1px)"></div>` : nothing}
-                </div>
-                <div class="soc-labels"><span><strong>${Math.round(soc)} %</strong> teď</span>${target != null ? html`<span class="muted">${soc >= target ? 'limit nabíjení' : 'cíl'} ${Math.round(target)} %</span>` : nothing}</div>
-              </div>` : nothing}
+            ${soc != null ? renderSocBar(soc, target) : nothing}
           </div>
           <div class="departure">
             <div class="muted small">Odjezd</div>
@@ -315,7 +357,7 @@ export class OigEvTab extends LitElement {
     const min = Math.min(...prices);
     const max = Math.max(...prices);
     const hours = slots.length / 4;
-    const every = hours > 48 ? 12 : hours > 24 ? 6 : hours > 12 ? 3 : 1;
+    const every = hourLabelStep(hours);
     const estimated = slots.some((s) => s.estimated);
     const height = (price: number) => (max > min ? 25 + ((price - min) / (max - min)) * 75 : 60);
     // kWh of each charging block, written over its first slot.
@@ -385,10 +427,10 @@ export class OigEvTab extends LitElement {
         </div>
         <div class="row" style="margin-top:12px">
           <label for="ev-pre" class="small">Topit v autě před odjezdem</label>
-          <select id="ev-pre" .value=${day.precondition === true ? 'yes' : day.precondition === false ? 'no' : 'auto'}
+          <select id="ev-pre" .value=${preconditionChoice(day.precondition)}
             @change=${(e: Event) => {
               const v = (e.target as HTMLSelectElement).value;
-              this.changeDay(day, kind, { departure: keepTrip, precondition: v === 'yes' ? true : v === 'no' ? false : null });
+              this.changeDay(day, kind, { departure: keepTrip, precondition: preconditionValue(v) });
             }}>
             <option value="auto">podle nastavení</option>
             <option value="yes">ano</option>
@@ -417,7 +459,7 @@ export class OigEvTab extends LitElement {
           ${days.map((d, i) => {
             const chip = dayChip(d);
             const index = this.week * 7 + i;
-            const label = index === 0 ? 'Dnes' : index === 1 ? 'Zítra' : dayTitle(d.date);
+            const label = dayLabel(index, d.date);
             const past = Boolean(d.departure) && new Date(d.departure as string).getTime() < Date.now();
             return html`<button class="day" aria-pressed=${d.date === this.selectedDate}
               @click=${() => { this.selectedDate = this.selectedDate === d.date ? null : d.date; this.message = ''; }}>
@@ -473,7 +515,7 @@ export class OigEvTab extends LitElement {
                 : ranked;
               const value = this.chosen[key] ?? '';
               const pick = candidates.find((c) => c.entity_id === value);
-              const why = value && value === configured ? 'nastaveno' : pick ? `návrh: ${reasonText(pick.reasons)}` : '';
+              const why = choiceReason(value, configured, pick?.reasons);
               return html`<div class="field">
                 <label for="role-${key}">${role.label}</label>
                 <select id="role-${key}" .value=${value}

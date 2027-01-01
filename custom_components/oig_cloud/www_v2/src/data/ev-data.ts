@@ -274,6 +274,27 @@ export const DISCOVERY_ROLES: { key: string; label: string; required?: boolean }
   { key: 'ev_outside_temp_entity', label: 'Venkovní teplota' },
 ];
 
+type WizardDiscovery = Pick<Discovery, 'control_mode' | 'switch_inverted' | 'current' | 'current_settings'>;
+
+/** Switching mode for the chosen switch: a mode already set for the same switch stays. */
+function wizardControlValues(switchEntity: string, discovery: WizardDiscovery): Record<string, unknown> {
+  const settings = discovery.current_settings ?? {};
+  const switchChanged = switchEntity !== (discovery.current?.ev_switch_entity ?? undefined);
+  if (settings.ev_control_mode && settings.ev_control_mode !== 'none' && !switchChanged) {
+    return { ev_control_mode: settings.ev_control_mode, ev_switch_inverted: Boolean(settings.ev_switch_inverted) };
+  }
+  return {
+    ev_control_mode: discovery.control_mode === 'none' ? 'wallbox' : discovery.control_mode,
+    ev_switch_inverted: discovery.switch_inverted,
+  };
+}
+
+/** Heating rule: off, the rule already set, or "when it is cold". */
+function wizardClimateWhen(heating: boolean, when: string | null | undefined): string {
+  if (!heating) return 'off';
+  return when && when !== 'off' ? when : 'cold';
+}
+
 /**
  * Settings the wizard saves from the chosen entities.
  *
@@ -282,29 +303,22 @@ export const DISCOVERY_ROLES: { key: string; label: string; required?: boolean }
  */
 export function wizardValues(
   chosen: Record<string, string>,
-  discovery: Pick<Discovery, 'control_mode' | 'switch_inverted' | 'current' | 'current_settings'>,
+  discovery: WizardDiscovery,
   options: { control: boolean; heating: boolean; targetLimit?: number; setCarLimit?: boolean },
 ): Record<string, unknown> {
   const values: Record<string, unknown> = {};
   for (const role of DISCOVERY_ROLES) {
     if (chosen[role.key]) values[role.key] = chosen[role.key];
   }
-  const settings = discovery.current_settings ?? {};
-  const switchChanged = chosen.ev_switch_entity !== (discovery.current?.ev_switch_entity ?? undefined);
   if (options.control && chosen.ev_switch_entity) {
-    const keep = settings.ev_control_mode && settings.ev_control_mode !== 'none' && !switchChanged;
-    values.ev_control_mode = keep
-      ? settings.ev_control_mode
-      : discovery.control_mode === 'none' ? 'wallbox' : discovery.control_mode;
-    values.ev_switch_inverted = keep ? Boolean(settings.ev_switch_inverted) : discovery.switch_inverted;
+    Object.assign(values, wizardControlValues(chosen.ev_switch_entity, discovery));
   } else {
     values.ev_control_mode = 'none';
   }
   if (options.targetLimit !== undefined) values.ev_target_limit_pct = options.targetLimit;
   if (options.setCarLimit !== undefined) values.ev_set_car_limit = options.targetLimit ? options.setCarLimit : false;
   if (chosen.ev_climate_entity) {
-    const when = settings.ev_climate_when;
-    values.ev_climate_when = options.heating ? (when && when !== 'off' ? when : 'cold') : 'off';
+    values.ev_climate_when = wizardClimateWhen(options.heating, discovery.current_settings?.ev_climate_when);
   }
   return values;
 }
