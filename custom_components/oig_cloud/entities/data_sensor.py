@@ -325,6 +325,9 @@ class OigCloudDataSensor(_DataSensorBase):
             local = self._local_bypass_state()
             if local is not None:
                 return local
+        return self._get_manager_notification_state(notification_manager)
+
+    def _get_manager_notification_state(self, notification_manager: Any) -> Any:
         if self._sensor_type == "latest_notification":
             return self._get_latest_notification_state(notification_manager)
 
@@ -374,6 +377,9 @@ class OigCloudDataSensor(_DataSensorBase):
         if key in ("0", "0.0", "off", "false"):
             return "off"
         return None
+
+    def _bypass_source(self) -> str:
+        return "cloud_notifications" if self._local_bypass_state() is None else "local"
 
     def _log_missing_notification_manager(self, method_name: str) -> None:
         if method_name == "get_bypass_status":
@@ -471,8 +477,7 @@ class OigCloudDataSensor(_DataSensorBase):
             notification_manager = getattr(
                 self.coordinator, "notification_manager", None
             )
-            local = self._local_bypass_state()
-            attributes["source"] = "local" if local is not None else "cloud_notifications"
+            attributes["source"] = self._bypass_source()
             if notification_manager is not None:
                 attributes["last_check"] = datetime.now().isoformat()
 

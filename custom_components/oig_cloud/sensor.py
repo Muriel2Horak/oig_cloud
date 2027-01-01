@@ -176,25 +176,24 @@ async def _cleanup_renamed_sensors(
             continue
 
         if _is_boiler_entity(entity_id, sensor_type):
-            if sensor_type in SENSOR_TYPES or boiler_enabled:
-                continue
-            removed += _remove_entity_entry(entity_reg, entity_entry, sensor_type)
-            continue
+            obsolete = sensor_type not in SENSOR_TYPES and not boiler_enabled
+        elif sensor_type.startswith("ev_"):
+            obsolete = not _is_ev_enabled(entry)
+        else:
+            obsolete = _should_remove_sensor(
+                entity_id, sensor_type, expected_sensor_types, deprecated_patterns
+            )
 
-        if sensor_type.startswith("ev_"):
-            # The car's sensors (ev/sensors.py) live outside SENSOR_TYPES and
-            # follow the enable_ev flag, like the boiler module's.
-            if (getattr(entry, "options", None) or {}).get(CONF_ENABLE_EV, False):
-                continue
-            removed += _remove_entity_entry(entity_reg, entity_entry, sensor_type)
-            continue
-
-        if _should_remove_sensor(
-            entity_id, sensor_type, expected_sensor_types, deprecated_patterns
-        ):
+        if obsolete:
             removed += _remove_entity_entry(entity_reg, entity_entry, sensor_type)
 
     return removed
+
+
+def _is_ev_enabled(entry: ConfigEntry) -> bool:
+    """The car's sensors (ev/sensors.py) live outside SENSOR_TYPES and follow
+    the enable_ev flag, like the boiler module's."""
+    return bool((getattr(entry, "options", None) or {}).get(CONF_ENABLE_EV, False))
 
 
 def _is_oig_sensor_entity(entity_id: str) -> bool:

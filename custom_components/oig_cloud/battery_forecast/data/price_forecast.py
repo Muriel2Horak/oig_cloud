@@ -56,27 +56,33 @@ def _to_czk_per_kwh(value: float, unit: str, eur_czk: Optional[float]) -> Option
     return None
 
 
+def _entry_slots(
+    entry: Any, unit: Optional[str], eur_czk: Optional[float]
+) -> List[Tuple[datetime, float]]:
+    """Quarter-hour slots of one forecast entry; empty when it is unusable."""
+    if not isinstance(entry, Mapping):
+        return []
+    start, end = _parse_time(entry.get("start")), _parse_time(entry.get("end"))
+    value = entry.get("value")
+    if start is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return []
+    if not math.isfinite(float(value)):
+        return []
+    czk = _to_czk_per_kwh(float(value), unit or "", eur_czk)
+    if czk is None:
+        return []
+    span = (end - start) if end is not None and end > start else SLOT
+    quarters = max(1, int(span / SLOT))
+    return [(start + SLOT * k, czk) for k in range(quarters)]
+
+
 def parse_forecast(
     entries: Any, unit: Optional[str], eur_czk: Optional[float]
 ) -> List[Tuple[datetime, float]]:
     """``(slot start, spot CZK/kWh)`` per quarter-hour; hourly entries spread."""
     result: List[Tuple[datetime, float]] = []
     for entry in entries if isinstance(entries, list) else []:
-        if not isinstance(entry, Mapping):
-            continue
-        start, end = _parse_time(entry.get("start")), _parse_time(entry.get("end"))
-        value = entry.get("value")
-        if start is None or isinstance(value, bool) or not isinstance(value, (int, float)):
-            continue
-        if not math.isfinite(float(value)):
-            continue
-        czk = _to_czk_per_kwh(float(value), unit or "", eur_czk)
-        if czk is None:
-            continue
-        span = (end - start) if end is not None and end > start else SLOT
-        quarters = max(1, int(span / SLOT))
-        for k in range(quarters):
-            result.append((start + SLOT * k, czk))
+        result.extend(_entry_slots(entry, unit, eur_czk))
     result.sort(key=lambda item: item[0])
     return result
 

@@ -173,40 +173,43 @@ def _home1_extra(item: Mapping[str, Any]) -> float:
     return 0.0
 
 
+def _price_range(prices: List[float]) -> Optional[str]:
+    if not prices:
+        return None
+    lo, hi = min(prices), max(prices)
+    return f"{lo:.2f}" if abs(hi - lo) < 0.005 else f"{lo:.2f}–{hi:.2f}"
+
+
+def _plan_block(slots: List[Tuple[datetime, Mapping[str, Any]]],
+                capacity: Optional[float], today: date) -> Dict[str, Any]:
+    """One block of the plan: consecutive slots with the same mode."""
+    prices = [p for p in (_num(i.get("spot_price")) for _, i in slots) if p is not None]
+    reasons = Counter(str(i.get("decision_reason") or "").strip() for _, i in slots)
+    reasons.pop("", None)
+    block = {
+        "od": _when(slots[0][0], today),
+        "do": _when(slots[-1][0] + _SLOT, today),
+        "rezim": str(slots[0][1].get("mode_name") or "-"),
+        "ze_site_kwh": round(sum(_num(i.get("grid_charge_kwh")) or 0.0 for _, i in slots), 1),
+        "cena_kc": _price_range(prices),
+        "home1_priplatek_kc": round(sum(_home1_extra(i) for _, i in slots), 1),
+        "soc_konec_pct": _pct(_num(slots[-1][1].get("battery_soc")), capacity),
+    }
+    if reasons:
+        block["duvod"] = reasons.most_common(1)[0][0][:120]
+    return block
+
+
 def _plan_blocks(rows, capacity, today) -> List[Dict[str, Any]]:
     blocks: List[Dict[str, Any]] = []
     current: List[Tuple[datetime, Mapping[str, Any]]] = []
-
-    def flush() -> None:
-        if not current:
-            return
-        prices = [p for p in (_num(i.get("spot_price")) for _, i in current) if p is not None]
-        reasons = Counter(str(i.get("decision_reason") or "").strip() for _, i in current)
-        reasons.pop("", None)
-        price: Optional[str] = None
-        if prices:
-            lo, hi = min(prices), max(prices)
-            price = f"{lo:.2f}" if abs(hi - lo) < 0.005 else f"{lo:.2f}–{hi:.2f}"
-        block = {
-            "od": _when(current[0][0], today),
-            "do": _when(current[-1][0] + _SLOT, today),
-            "rezim": str(current[0][1].get("mode_name") or "-"),
-            "ze_site_kwh": round(sum(_num(i.get("grid_charge_kwh")) or 0.0 for _, i in current), 1),
-            "cena_kc": price,
-            "home1_priplatek_kc": round(sum(_home1_extra(i) for _, i in current), 1),
-            "soc_konec_pct": _pct(_num(current[-1][1].get("battery_soc")), capacity),
-        }
-        if reasons:
-            block["duvod"] = reasons.most_common(1)[0][0][:120]
-        blocks.append(block)
-
     for t, item in rows:
-        mode = item.get("mode_name")
-        if current and mode != current[-1][1].get("mode_name"):
-            flush()
+        if current and item.get("mode_name") != current[-1][1].get("mode_name"):
+            blocks.append(_plan_block(current, capacity, today))
             current = []
         current.append((t, item))
-    flush()
+    if current:
+        blocks.append(_plan_block(current, capacity, today))
     return blocks[:MAX_PLAN_BLOCKS]
 
 
@@ -270,6 +273,34 @@ def _windows(hourly: List[Dict[str, Any]], today: date) -> Dict[str, Any]:
 FLEX_EXPORT_MIN_KWH = 0.3   # an hour exporting at least this much has real surplus
 
 
+# One hour of a flexible load: (hourly row, price of extra consumption, solar surplus?)
+_FlexHour = Tuple[Dict[str, Any], float, bool]
+
+
+def _flex_hours_by_day(hourly: List[Dict[str, Any]], today: date) -> Dict[int, List[_FlexHour]]:
+    by_day: Dict[int, List[_FlexHour]] = {}
+    for row in hourly:
+        surplus = (row.get("export_kwh") or 0.0) >= FLEX_EXPORT_MIN_KWH and row.get("prodej") is not None
+        price = row.get("prodej") if surplus else row.get("nakup")
+        if price is None:
+            continue
+        by_day.setdefault((row["_dt"].date() - today).days, []).append((row, float(price), surplus))
+    return by_day
+
+
+def _cheapest_flex_window(rows: List[_FlexHour]) -> Optional[Tuple[float, List[_FlexHour]]]:
+    """(average price, hours) of the first cheapest uninterrupted window."""
+    best: Optional[Tuple[float, List[_FlexHour]]] = None
+    for i in range(len(rows) - WINDOW_HOURS + 1):
+        chunk = rows[i:i + WINDOW_HOURS]
+        if chunk[-1][0]["_dt"] - chunk[0][0]["_dt"] != timedelta(hours=WINDOW_HOURS - 1):
+            continue
+        avg = sum(c[1] for c in chunk) / WINDOW_HOURS
+        if best is None or avg < best[0]:
+            best = (avg, chunk)
+    return best
+
+
 def _flex_windows(hourly: List[Dict[str, Any]], today: date) -> Dict[str, Any]:
     """Cheapest 3 h for flexible loads (washing machine, dishwasher, boiler).
 
@@ -278,27 +309,12 @@ def _flex_windows(hourly: List[Dict[str, Any]], today: date) -> Dict[str, Any]:
     the model got this backwards live ("avoid big loads at noon").
     """
     out: Dict[str, Any] = {}
-    by_day: Dict[int, List[Tuple[Dict[str, Any], float, bool]]] = {}
-    for row in hourly:
-        surplus = (row.get("export_kwh") or 0.0) >= FLEX_EXPORT_MIN_KWH and row.get("prodej") is not None
-        price = row.get("prodej") if surplus else row.get("nakup")
-        if price is None:
-            continue
-        by_day.setdefault((row["_dt"].date() - today).days, []).append((row, float(price), surplus))
+    by_day = _flex_hours_by_day(hourly, today)
     for offset, key in ((0, "dnes"), (1, "zitra")):
-        rows = by_day.get(offset, [])
-        best_avg: Optional[float] = None
-        best_chunk: list = []
-        for i in range(len(rows) - WINDOW_HOURS + 1):
-            chunk = rows[i:i + WINDOW_HOURS]
-            if chunk[-1][0]["_dt"] - chunk[0][0]["_dt"] != timedelta(hours=WINDOW_HOURS - 1):
-                continue
-            avg = sum(c[1] for c in chunk) / WINDOW_HOURS
-            if best_avg is None or avg < best_avg:
-                best_avg, best_chunk = avg, chunk
-        if best_avg is None:
+        best = _cheapest_flex_window(by_day.get(offset, []))
+        if best is None:
             continue
-        avg, chunk = best_avg, best_chunk
+        avg, chunk = best
         surplus_hours = sum(1 for c in chunk if c[2])
         out[key] = {
             "od": chunk[0][0]["_dt"].strftime("%H:%M"),
@@ -311,6 +327,35 @@ def _flex_windows(hourly: List[Dict[str, Any]], today: date) -> Dict[str, Any]:
 
 # --------------------------------------------------------------------------- sources
 
+def _hourly_points(hourly: Optional[Mapping[str, Any]]) -> List[Tuple[datetime, float]]:
+    """(hour, kW) of an hourly forecast; unreadable items are left out."""
+    points: List[Tuple[datetime, float]] = []
+    for key, kw in (hourly or {}).items():
+        t, value = _parse_dt(key), _num(kw)
+        if t is not None and value is not None:
+            points.append((t, value))
+    return points
+
+
+def _solar_remaining(points: List[Tuple[datetime, float]], now: datetime) -> Optional[float]:
+    """Production from the current hour on; None without a forecast."""
+    if not points:
+        return None
+    this_hour = now.replace(minute=0, second=0, microsecond=0)
+    remaining = 0.0
+    for t, value in points:
+        if t >= this_hour:
+            remaining += value
+    return round(remaining, 1)
+
+
+def _solar_peak(points: List[Tuple[datetime, float]]) -> Optional[str]:
+    if not points:
+        return None
+    best = max(points, key=lambda tv: tv[1])
+    return best[0].strftime("%H:%M") if best[1] > 0 else None
+
+
 def _solar(solar: Mapping[str, Any], now: datetime) -> Dict[str, Any]:
     if not solar:
         return {}
@@ -322,32 +367,12 @@ def _solar(solar: Mapping[str, Any], now: datetime) -> Dict[str, Any]:
         key = (today + timedelta(days=offset)).isoformat()
         return _r(_num(daily.get(key)))
 
-    remaining = 0.0
-    seen = False
-    for key, kw in (solar.get("today_hourly") or {}).items():
-        t = _parse_dt(key)
-        value = _num(kw)
-        if t is None or value is None:
-            continue
-        seen = True
-        if t >= now.replace(minute=0, second=0, microsecond=0):
-            remaining += value
-    peak = None
-    tomorrow: List[Tuple[datetime, float]] = []
-    for key, kw in (solar.get("tomorrow_hourly") or {}).items():
-        t, value = _parse_dt(key), _num(kw)
-        if t is not None and value is not None:
-            tomorrow.append((t, value))
-    if tomorrow:
-        best = max(tomorrow, key=lambda tv: tv[1])
-        if best[1] > 0:
-            peak = best[0].strftime("%H:%M")
     out = {
         "dnes_kwh": day_total(0),
-        "dnes_zbyva_kwh": round(remaining, 1) if seen else None,
+        "dnes_zbyva_kwh": _solar_remaining(_hourly_points(solar.get("today_hourly")), now),
         "zitra_kwh": day_total(1),
         "pozitri_kwh": day_total(2),
-        "zitra_spicka": peak,
+        "zitra_spicka": _solar_peak(_hourly_points(solar.get("tomorrow_hourly"))),
         "stari_h": _r(_num(solar.get("age_hours"))),
         "zastarala": bool(solar.get("stale")),
     }
@@ -434,6 +459,32 @@ def _anomalies(entries: Iterable[Any]) -> List[Dict[str, Any]]:
 
 # --------------------------------------------------------------------------- public
 
+def _soc_min(rows: Sequence[Tuple[datetime, Mapping[str, Any]]],
+             capacity: Optional[float], today: date) -> Optional[Dict[str, Any]]:
+    """The lowest planned battery level and when it comes."""
+    socs = [(t, kwh) for t, kwh in ((t, _num(i.get("battery_soc"))) for t, i in rows) if kwh is not None]
+    if not socs or not capacity:
+        return None
+    t_min, kwh = min(socs, key=lambda tk: tk[1])
+    return {"pct": _pct(kwh, capacity), "kwh": round(kwh, 1), "kdy": _when(t_min, today)}
+
+
+def _now_block(inputs: Mapping[str, Any], now: datetime, capacity: Optional[float],
+               tariff_now: Any) -> Dict[str, Any]:
+    soc_pct = _num(inputs.get("soc_pct"))
+    ted = {
+        "cas": now.strftime("%d.%m. %H:%M"),
+        "soc_pct": int(round(soc_pct)) if soc_pct is not None else None,
+        "soc_kwh": _r(soc_pct / 100 * capacity) if soc_pct is not None and capacity else None,
+        "kapacita_kwh": _r(capacity),
+        "rezim": inputs.get("mode"),
+        "nakup_kc": _r(_num(inputs.get("buy_price")), 2),
+        "prodej_kc": _r(_num(inputs.get("sell_price")), 2),
+        "tarif": tariff_now,
+    }
+    return {k: v for k, v in ted.items() if v is not None}
+
+
 def build_snapshot(inputs: Mapping[str, Any]) -> Dict[str, Any]:
     """Structured snapshot from collected plain inputs (see module doc)."""
     now = _naive(inputs.get("now") or datetime.now())
@@ -446,30 +497,12 @@ def build_snapshot(inputs: Mapping[str, Any]) -> Dict[str, Any]:
     rows = _upcoming(inputs.get("timeline") or [], now, int(_num(inputs.get("lookback_minutes")) or 0))
     hourly = _hourly(rows, capacity, today, nt, vt)
 
-    soc_min = None
-    socs = [(t, kwh) for t, kwh in ((t, _num(i.get("battery_soc"))) for t, i in rows) if kwh is not None]
-    if socs and capacity:
-        t_min, kwh = min(socs, key=lambda tk: tk[1])
-        soc_min = {"pct": _pct(kwh, capacity), "kwh": round(kwh, 1), "kdy": _when(t_min, today)}
-
-    soc_pct = _num(inputs.get("soc_pct"))
-    ted = {
-        "cas": now.strftime("%d.%m. %H:%M"),
-        "soc_pct": int(round(soc_pct)) if soc_pct is not None else None,
-        "soc_kwh": _r(soc_pct / 100 * capacity) if soc_pct is not None and capacity else None,
-        "kapacita_kwh": _r(capacity),
-        "rezim": inputs.get("mode"),
-        "nakup_kc": _r(_num(inputs.get("buy_price")), 2),
-        "prodej_kc": _r(_num(inputs.get("sell_price")), 2),
-        "tarif": tariff.get("current") or _tariff_at(now, nt, vt),
-    }
-
     consumption = inputs.get("planned_consumption") or {}
     cost = inputs.get("cost_today") or {}
     snapshot = {
-        "ted": {k: v for k, v in ted.items() if v is not None},
+        "ted": _now_block(inputs, now, capacity, tariff.get("current") or _tariff_at(now, nt, vt)),
         "plan_bloky": _plan_blocks(rows, capacity, today),
-        "soc_min": soc_min,
+        "soc_min": _soc_min(rows, capacity, today),
         "hodiny": hourly,
         "okna": _windows(hourly, today),
         "okna_flex": _flex_windows(hourly, today),
@@ -507,13 +540,8 @@ def _span(start: str, end: str) -> str:
     return f"{start}–{time_b}" if day_a == day_b and time_b else f"{start}–{end}"
 
 
-def render_snapshot(s: Mapping[str, Any]) -> str:
-    """Render the snapshot as the compact Czech text block the model reads."""
+def _render_plan(s: Mapping[str, Any]) -> List[str]:
     lines: List[str] = []
-    ted = s.get("ted") or {}
-    if ted:
-        lines.append("TEĎ: " + ", ".join(f"{k}={_fmt(v)}" for k, v in ted.items()))
-
     blocks = s.get("plan_bloky") or []
     if blocks:
         lines.append("PLÁN REŽIMŮ (od–do, režim, nabití ze sítě kWh, nákupní cena Kč/kWh, "
@@ -529,15 +557,24 @@ def render_snapshot(s: Mapping[str, Any]) -> str:
     if s.get("soc_min"):
         m = s["soc_min"]
         lines.append(f"NEJNIŽŠÍ SoC V PLÁNU: {m['pct']} % ({m['kwh']:g} kWh) {m['kdy']}")
+    return lines
 
+
+def _render_hours(s: Mapping[str, Any]) -> List[str]:
     hourly = s.get("hodiny") or []
-    if hourly:
-        lines.append("HODINY (hodina, nákup Kč, prodej Kč, FVE kWh, spotřeba kWh, "
-                     "nabití ze sítě kWh, export do sítě kWh, SoC %, režim, tarif):")
-        for r in hourly:
-            lines.append("  " + " ".join(_fmt(r.get(k)) for k in (
-                "h", "nakup", "prodej", "fve_kwh", "spotreba_kwh",
-                "ze_site_nabiti_kwh", "export_kwh", "soc_pct", "rezim", "tarif")))
+    if not hourly:
+        return []
+    lines = ["HODINY (hodina, nákup Kč, prodej Kč, FVE kWh, spotřeba kWh, "
+             "nabití ze sítě kWh, export do sítě kWh, SoC %, režim, tarif):"]
+    for r in hourly:
+        lines.append("  " + " ".join(_fmt(r.get(k)) for k in (
+            "h", "nakup", "prodej", "fve_kwh", "spotreba_kwh",
+            "ze_site_nabiti_kwh", "export_kwh", "soc_pct", "rezim", "tarif")))
+    return lines
+
+
+def _render_windows(s: Mapping[str, Any]) -> List[str]:
+    lines: List[str] = []
     windows = s.get("okna") or {}
     if windows:
         lines.append("CENOVÁ OKNA (3 h, průměr nákupní ceny): " + "; ".join(
@@ -551,32 +588,56 @@ def render_snapshot(s: Mapping[str, Any]) -> str:
                          for day, w in flex.items()))
     if s.get("zaporne_ceny"):
         lines.append("ZÁPORNÉ CENY: " + ", ".join(s["zaporne_ceny"]))
+    return lines
 
-    for title, key in (("FVE PŘEDPOVĚĎ", "fve"), ("SPOTŘEBA PLÁN", "spotreba"),
-                       ("BOJLER", "bojler"), ("NÁKLADY DNES", "naklady_dnes")):
-        data = s.get(key) or {}
-        if data:
-            lines.append(f"{title}: " + ", ".join(f"{k}={_fmt(v)}" for k, v in data.items()))
 
+def _render_values(title: str, data: Mapping[str, Any]) -> List[str]:
+    """One "TITLE: key=value, ..." line, or nothing without data."""
+    if not data:
+        return []
+    return [f"{title}: " + ", ".join(f"{k}={_fmt(v)}" for k, v in data.items())]
+
+
+def _render_chmu(s: Mapping[str, Any]) -> List[str]:
     chmu = s.get("chmu") or []
-    if chmu:
-        lines.append("VÝSTRAHY ČHMÚ:")
-        for w in chmu:
-            lines.append(f"  {w['udalost']} ({w['zavaznost']}) {_fmt(w.get('od'))} až "
-                         f"{_fmt(w.get('do'))}. {w.get('popis', '')}".rstrip())
-    else:
-        lines.append("VÝSTRAHY ČHMÚ: žádné")
+    if not chmu:
+        return ["VÝSTRAHY ČHMÚ: žádné"]
+    lines = ["VÝSTRAHY ČHMÚ:"]
+    for w in chmu:
+        lines.append(f"  {w['udalost']} ({w['zavaznost']}) {_fmt(w.get('od'))} až "
+                     f"{_fmt(w.get('do'))}. {w.get('popis', '')}".rstrip())
+    return lines
 
+
+def _render_sensor(x: Mapping[str, Any]) -> str:
+    unit = (" " + x["jednotka"]) if x.get("jednotka") else ""
+    detail = f" {json.dumps(x['detail'], ensure_ascii=False)}" if x.get("detail") else ""
+    return f"{x['nazev']}={x['stav']}{unit}{detail}"
+
+
+def _render_sensors_and_anomalies(s: Mapping[str, Any]) -> List[str]:
+    lines: List[str] = []
     sensors = s.get("senzory") or []
     if sensors:
-        lines.append("DALŠÍ SENZORY (vybral majitel): " + "; ".join(
-            f"{x['nazev']}={x['stav']}{(' ' + x['jednotka']) if x.get('jednotka') else ''}"
-            + (f" {json.dumps(x['detail'], ensure_ascii=False)}" if x.get("detail") else "")
-            for x in sensors))
+        lines.append("DALŠÍ SENZORY (vybral majitel): " + "; ".join(_render_sensor(x) for x in sensors))
     anomalies = s.get("anomalie") or []
     if anomalies:
         lines.append("ANOMÁLIE ZA 23 H (druh×počet, naposledy): " + ", ".join(
             f"{a['druh']}×{a['pocet']} {a['naposledy']}" for a in anomalies))
+    return lines
+
+
+def render_snapshot(s: Mapping[str, Any]) -> str:
+    """Render the snapshot as the compact Czech text block the model reads."""
+    lines = _render_values("TEĎ", s.get("ted") or {})
+    lines += _render_plan(s)
+    lines += _render_hours(s)
+    lines += _render_windows(s)
+    for title, key in (("FVE PŘEDPOVĚĎ", "fve"), ("SPOTŘEBA PLÁN", "spotreba"),
+                       ("BOJLER", "bojler"), ("NÁKLADY DNES", "naklady_dnes")):
+        lines += _render_values(title, s.get(key) or {})
+    lines += _render_chmu(s)
+    lines += _render_sensors_and_anomalies(s)
     return "\n".join(lines)
 
 

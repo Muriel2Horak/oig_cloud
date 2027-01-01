@@ -13,22 +13,47 @@ from typing import Any, Mapping
 from ..battery_forecast.utils_common import get_tariff_for_datetime
 
 
+def _percentage_commercial_price(
+    spot_price_czk: float, current_tariff: str, options: Mapping[str, Any]
+) -> float:
+    """Spot plus a percentage fee; a negative spot has its own fee."""
+    positive_fee_percent = options.get("spot_positive_fee_percent", 15.0)
+    negative_fee_percent = options.get("spot_negative_fee_percent", 9.0)
+    if current_tariff == "NT":
+        positive_fee_percent = options.get(
+            "spot_positive_fee_percent_nt", positive_fee_percent
+        )
+        negative_fee_percent = options.get(
+            "spot_negative_fee_percent_nt", negative_fee_percent
+        )
+
+    if spot_price_czk >= 0:
+        return spot_price_czk * (1 + positive_fee_percent / 100.0)
+    return spot_price_czk * (1 - negative_fee_percent / 100.0)
+
+
+def _fixed_commercial_price(current_tariff: str, options: Mapping[str, Any]) -> float:
+    fixed_price_vt: float = options.get("fixed_commercial_price_vt", 4.50)
+    fixed_price_nt: float = options.get("fixed_commercial_price_nt", fixed_price_vt)
+    return fixed_price_vt if current_tariff == "VT" else fixed_price_nt
+
+
+def _fixed_fee_commercial_price(
+    spot_price_czk: float, current_tariff: str, options: Mapping[str, Any]
+) -> float:
+    """Spot plus a fixed fee per MWh."""
+    fee_mwh = options.get("spot_fixed_fee_mwh", 0.0)
+    if current_tariff == "NT":
+        fee_mwh = options.get("spot_fixed_fee_mwh_nt", fee_mwh)
+    return spot_price_czk + fee_mwh / 1000.0
+
+
 def import_price_15min(
     spot_price_czk: float, target_datetime: datetime, options: Mapping[str, Any]
 ) -> float:
     """Vypočítat finální cenu včetně obchodních a distribučních poplatků a DPH."""
 
     pricing_model = options.get("spot_pricing_model", "percentage")
-    positive_fee_percent = options.get("spot_positive_fee_percent", 15.0)
-    negative_fee_percent = options.get("spot_negative_fee_percent", 9.0)
-    fixed_fee_mwh = options.get("spot_fixed_fee_mwh", 0.0)
-    positive_fee_percent_nt = options.get(
-        "spot_positive_fee_percent_nt", positive_fee_percent
-    )
-    negative_fee_percent_nt = options.get(
-        "spot_negative_fee_percent_nt", negative_fee_percent
-    )
-    fixed_fee_mwh_nt = options.get("spot_fixed_fee_mwh_nt", fixed_fee_mwh)
     distribution_fee_vt_kwh = options.get("distribution_fee_vt_kwh", 1.50)
     distribution_fee_nt_kwh = options.get("distribution_fee_nt_kwh", 1.20)
     vat_rate = options.get("vat_rate", 21.0)
@@ -36,32 +61,15 @@ def import_price_15min(
     current_tariff = get_tariff_for_datetime(target_datetime, options)
 
     if pricing_model == "percentage":
-        if spot_price_czk >= 0:
-            fee_percent = (
-                positive_fee_percent_nt
-                if current_tariff == "NT"
-                else positive_fee_percent
-            )
-            commercial_price = spot_price_czk * (1 + fee_percent / 100.0)
-        else:
-            fee_percent = (
-                negative_fee_percent_nt
-                if current_tariff == "NT"
-                else negative_fee_percent
-            )
-            commercial_price = spot_price_czk * (1 - fee_percent / 100.0)
+        commercial_price = _percentage_commercial_price(
+            spot_price_czk, current_tariff, options
+        )
     elif pricing_model == "fixed_prices":
-        fixed_price_vt = options.get("fixed_commercial_price_vt", 4.50)
-        fixed_price_nt = options.get("fixed_commercial_price_nt", fixed_price_vt)
-        commercial_price = (
-            fixed_price_vt if current_tariff == "VT" else fixed_price_nt
-        )
+        commercial_price = _fixed_commercial_price(current_tariff, options)
     else:
-        fee_mwh = (
-            fixed_fee_mwh_nt if current_tariff == "NT" else fixed_fee_mwh
+        commercial_price = _fixed_fee_commercial_price(
+            spot_price_czk, current_tariff, options
         )
-        fixed_fee_kwh = fee_mwh / 1000.0
-        commercial_price = spot_price_czk + fixed_fee_kwh
 
     distribution_fee = (
         distribution_fee_vt_kwh
