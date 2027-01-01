@@ -147,6 +147,26 @@ def test_garbage_is_ignored_when_loading():
     assert cal.days == {} and cal.vacations == []
 
 
+def test_unreadable_parts_are_skipped_and_the_rest_is_kept():
+    assert EvCalendarData.from_dict(None).as_dict() == {"days": {}, "vacations": []}
+    assert EvCalendarData.from_dict({"days": [], "vacations": "x"}).as_dict() == {"days": {}, "vacations": []}
+    cal = EvCalendarData.from_dict(
+        {
+            "days": {
+                "2026-11-17": "junk",
+                "2026-11-18": {"kind": "bogus", "departure": "25:00", "precondition": 0},
+                "2026-11-19": {"kind": "trip", "departure": "05:10"},
+            },
+            "vacations": [None, ["2026-11-25", "2026-11-20"], ["2026-12-01", "2026-12-02"], ["2026-11-23", "2026-11-24"]],
+        }
+    )
+    assert cal.days == {
+        date(2026, 11, 18): DayOverride(precondition=False),
+        date(2026, 11, 19): DayOverride(kind=DAY_TRIP, departure=time(5, 10)),
+    }
+    assert cal.vacations == [(date(2026, 11, 23), date(2026, 11, 24)), (date(2026, 12, 1), date(2026, 12, 2))]
+
+
 def test_upcoming_days_lists_two_weeks():
     days = upcoming_days(_profile(), datetime(2026, 11, 16, 8, 0, tzinfo=TZ), None)
     assert len(days) == 14
