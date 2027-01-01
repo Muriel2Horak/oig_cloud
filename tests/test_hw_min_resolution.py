@@ -101,8 +101,7 @@ def _run(sensor: _PlannerSensor):
         current_capacity=5.0,
         max_capacity=10.0,
         box_floor=box_floor,
-        run_id="test-run",
-        correlation_id="test-corr",
+        run=forecast_update_module.PlannerRun(run_id="test-run", correlation_id="test-corr"),
     )
 
 

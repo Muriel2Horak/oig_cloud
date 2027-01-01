@@ -287,6 +287,25 @@ def _log_watchdog_correction(
     )
 
 
+def _planned_mode_now(
+    sensor: Any, now: datetime
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """The timeline and the mode it plans now; no mode without a timeline."""
+    timeline, _ = get_mode_switch_timeline(sensor)
+    if not timeline:
+        return timeline, None
+    return timeline, get_planned_mode_for_time(sensor, now, timeline)
+
+
+async def _maintain_planned_mode(
+    sensor: Any, now: datetime, timeline: List[Dict[str, Any]], mode: str
+) -> None:
+    """The box is in the planned mode: keep its battery action and charge current."""
+    await _apply_planned_battery_action(sensor, now, timeline)
+    if mode == "Home UPS":
+        await ensure_ups_charge_current(sensor, now)
+
+
 async def auto_switch_watchdog_tick(sensor: Any, now: datetime) -> None:
     """Periodic check that correct mode is applied."""
     if not auto_mode_switch_enabled(sensor):
@@ -296,19 +315,13 @@ async def auto_switch_watchdog_tick(sensor: Any, now: datetime) -> None:
     if await enforce_ev_backup_ups(sensor, now):
         return
 
-    timeline, _ = get_mode_switch_timeline(sensor)
-    if not timeline:
-        return
-
-    desired_mode = get_planned_mode_for_time(sensor, now, timeline)
+    timeline, desired_mode = _planned_mode_now(sensor, now)
     if not desired_mode:
         return
 
     current_mode = get_current_box_mode(sensor)
     if current_mode == desired_mode:
-        await _apply_planned_battery_action(sensor, now, timeline)
-        if desired_mode == "Home UPS":
-            await ensure_ups_charge_current(sensor, now)
+        await _maintain_planned_mode(sensor, now, timeline, desired_mode)
         return
 
     context = SwitchContext(
@@ -649,6 +662,20 @@ def _car_limited_charge_amps(sensor: Any, hass: Any, box_id: str, wanted: int) -
     )
 
 
+def _safe_car_limited_charge_amps(sensor: Any, hass: Any, box_id: str, wanted: int) -> int:
+    try:
+        return _car_limited_charge_amps(sensor, hass, box_id, wanted)
+    except Exception as err:  # keep the configured current
+        _LOGGER.debug("[AutoModeSwitch] Breaker limit for the car skipped: %s", err)
+        return wanted
+
+
+def _shield_busy(shield: Any) -> bool:
+    return shield is not None and bool(
+        getattr(shield, "pending", None) or getattr(shield, "queue", None) or getattr(shield, "running", None)
+    )
+
+
 async def ensure_ups_charge_current(sensor: Any, now: datetime) -> bool:
     """Write the configured Home UPS charge current once per Home UPS stretch.
 
@@ -672,10 +699,7 @@ async def ensure_ups_charge_current(sensor: Any, now: datetime) -> bool:
         return False
     car = ev_backup_car_drawing(sensor)
     if car:
-        try:
-            amps = _car_limited_charge_amps(sensor, hass, box_id, amps)
-        except Exception as err:  # keep the configured current
-            _LOGGER.debug("[AutoModeSwitch] Breaker limit for the car skipped: %s", err)
+        amps = _safe_car_limited_charge_amps(sensor, hass, box_id, amps)
     if current is not None and abs(current - amps) < 1:
         return False
     since = _get_last_mode_change_time(sensor)
@@ -683,10 +707,7 @@ async def ensure_ups_charge_current(sensor: Any, now: datetime) -> bool:
         return False
     if _charge_write_redundant(sensor, since, car, current, amps, now):
         return False
-    shield = get_service_shield(sensor)
-    if shield is not None and (
-        getattr(shield, "pending", None) or getattr(shield, "queue", None) or getattr(shield, "running", None)
-    ):
+    if _shield_busy(get_service_shield(sensor)):
         return False  # our own mode/charge steps are still running
     sensor._ups_charge_sent_for = (since, car)
     sensor._ups_charge_sent_amps = amps
@@ -879,6 +900,31 @@ async def _prepare_for_box_mode(sensor: Any, target_mode: str) -> None:
         await _stop_planned_export(sensor, "box mode leaving Home 1")
 
 
+def _car_keeps_home_ups(sensor: Any, target_mode: str, reason: str) -> bool:
+    """True while the car charging on the backup output forbids leaving Home UPS."""
+    if target_mode != SERVICE_MODE_HOME_UPS and ev_backup_car_drawing(sensor):
+        _LOGGER.info(
+            "[AutoModeSwitch] Keeping Home UPS (%s wanted %s): the car on the backup output is charging",
+            reason,
+            target_mode,
+        )
+        return True
+    return False
+
+
+def _shield_processing_mode_change(sensor: Any, target_mode: str, reason: str) -> bool:
+    service_shield = get_service_shield(sensor)
+    if service_shield and hasattr(service_shield, "has_pending_mode_change"):
+        if service_shield.has_pending_mode_change(target_mode):
+            _LOGGER.debug(
+                "[AutoModeSwitch] Skipping %s (%s) - shield already processing mode change",
+                target_mode,
+                reason,
+            )
+            return True
+    return False
+
+
 async def execute_mode_change(
     sensor: Any,
     target_mode: str,
@@ -903,22 +949,10 @@ async def execute_mode_change(
 
     now = dt_util.now()
     await _prepare_for_box_mode(sensor, target_mode)
-    if target_mode != SERVICE_MODE_HOME_UPS and ev_backup_car_drawing(sensor):
-        _LOGGER.info(
-            "[AutoModeSwitch] Keeping Home UPS (%s wanted %s): the car on the backup output is charging",
-            reason,
-            target_mode,
-        )
+    if _car_keeps_home_ups(sensor, target_mode, reason):
         return context
-    service_shield = get_service_shield(sensor)
-    if service_shield and hasattr(service_shield, "has_pending_mode_change"):
-        if service_shield.has_pending_mode_change(target_mode):
-            _LOGGER.debug(
-                "[AutoModeSwitch] Skipping %s (%s) - shield already processing mode change",
-                target_mode,
-                reason,
-            )
-            return context
+    if _shield_processing_mode_change(sensor, target_mode, reason):
+        return context
 
     if (
         sensor._last_auto_switch_request  # pylint: disable=protected-access
@@ -1014,6 +1048,57 @@ def manual_hold_until(sensor: Any) -> Optional[datetime]:
     return boundary
 
 
+def _hold_manual_mode(
+    sensor: Any,
+    current_mode: Optional[str],
+    desired_mode: str,
+    reason: str,
+    context: Optional[SwitchContext],
+) -> bool:
+    """True, with a retry at its end, while the user's manual mode is held."""
+    # Re-asserting the same plan (watchdog, refresh of the current block) waits
+    # out a manual change; a new plan decision at a slot boundary does not.
+    if context is None or context.reason_code not in (
+        REASON_WATCHDOG_ENFORCEMENT,
+        REASON_CURRENT_BLOCK,
+    ):
+        return False
+    hold_until = manual_hold_until(sensor)
+    now = dt_util.now()
+    if hold_until is None or now >= hold_until:
+        return False
+    _LOGGER.info(
+        "[AutoModeSwitch] Holding manual mode %s until %s (%s wanted %s)",
+        current_mode,
+        hold_until.isoformat(),
+        reason,
+        desired_mode,
+    )
+    # Rebuild from the plan valid then, as the min-interval path does.
+    schedule_auto_switch_retry(sensor, (hold_until - now).total_seconds())
+    return True
+
+
+def _defer_for_min_interval(sensor: Any, desired_mode: str, reason: str) -> bool:
+    """True, with a retry at its end, while the anti-flapping interval runs."""
+    last_changed = _get_last_mode_change_time(sensor)
+    if not last_changed:
+        return False
+    now = dt_util.now()
+    eligible_at = last_changed + timedelta(minutes=MIN_AUTO_SWITCH_INTERVAL_MINUTES)
+    if now >= eligible_at:
+        return False
+    _LOGGER.info(
+        "[AutoModeSwitch] Deferring mode change to %s (%s) until %s - min interval not met",
+        desired_mode,
+        reason,
+        eligible_at.isoformat(),
+    )
+    # Rebuild from the current plan at expiry, never replay a stale target.
+    schedule_auto_switch_retry(sensor, (eligible_at - now).total_seconds())
+    return True
+
+
 async def ensure_current_mode(
     sensor: Any,
     desired_mode: str,
@@ -1026,39 +1111,10 @@ async def ensure_current_mode(
             "[AutoModeSwitch] Mode already %s (%s), no action", desired_mode, reason
         )
         return context
-    # Re-asserting the same plan (watchdog, refresh of the current block) waits
-    # out a manual change; a new plan decision at a slot boundary does not.
-    if context is not None and context.reason_code in (
-        REASON_WATCHDOG_ENFORCEMENT,
-        REASON_CURRENT_BLOCK,
-    ):
-        hold_until = manual_hold_until(sensor)
-        now = dt_util.now()
-        if hold_until is not None and now < hold_until:
-            _LOGGER.info(
-                "[AutoModeSwitch] Holding manual mode %s until %s (%s wanted %s)",
-                current_mode,
-                hold_until.isoformat(),
-                reason,
-                desired_mode,
-            )
-            # Rebuild from the plan valid then, as the min-interval path does.
-            schedule_auto_switch_retry(sensor, (hold_until - now).total_seconds())
-            return context
-    last_changed = _get_last_mode_change_time(sensor)
-    if last_changed:
-        now = dt_util.now()
-        eligible_at = last_changed + timedelta(minutes=MIN_AUTO_SWITCH_INTERVAL_MINUTES)
-        if now < eligible_at:
-            _LOGGER.info(
-                "[AutoModeSwitch] Deferring mode change to %s (%s) until %s - min interval not met",
-                desired_mode,
-                reason,
-                eligible_at.isoformat(),
-            )
-            # Rebuild from the current plan at expiry, never replay a stale target.
-            schedule_auto_switch_retry(sensor, (eligible_at - now).total_seconds())
-            return context
+    if _hold_manual_mode(sensor, current_mode, desired_mode, reason, context):
+        return context
+    if _defer_for_min_interval(sensor, desired_mode, reason):
+        return context
     return await execute_mode_change(sensor, desired_mode, reason, context=context)
 
 

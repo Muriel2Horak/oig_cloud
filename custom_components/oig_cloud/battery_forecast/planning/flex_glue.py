@@ -31,11 +31,13 @@ from ...const import (
     DOMAIN,
     KEY_BOILER_RUNTIMES,
 )
+from ...ev.planner import EvPlan
 from ..types import DEFAULT_CHARGE_EFFICIENCY, DEFAULT_EFFICIENCY
 from .flex_loads import (
     CONSUMER_BATTERY,
     CONSUMER_EV,
     DEFAULT_PRIORITY,
+    EvRequest,
     FlexInputs,
     FlexPlan,
     GridLimits,
@@ -228,6 +230,36 @@ def _ev_runtime(sensor: Any) -> Any:
     return get_ev_runtime(hass, entry_id)
 
 
+def _ev_request(sensor: Any, ev_runtime: Any) -> Optional[EvRequest]:
+    """Hook the car controller to this sensor and take its request for this cycle."""
+    if ev_runtime is None:
+        return None
+    ev_runtime.request_replan = lambda: request_flex_replan(sensor)
+    _attach_box_hooks(sensor, ev_runtime)
+    return ev_runtime.build_request()
+
+
+def _publish_ev_plan(ev_runtime: Any, ev_plan: Optional[EvPlan]) -> None:
+    if ev_runtime is not None:
+        ev_runtime.publish(ev_plan)
+
+
+def _grid_limits(options: Dict[str, Any]) -> GridLimits:
+    limits = GridLimits(
+        breaker_a=float(options.get(CONF_GRID_BREAKER_A, DEFAULT_GRID_BREAKER_A) or 0.0),
+        reserve_a=float(options.get(CONF_GRID_RESERVE_A, DEFAULT_GRID_RESERVE_A) or 0.0),
+        phases=int(options.get(CONF_GRID_PHASES, DEFAULT_GRID_PHASES) or 3),
+    )
+    if limits.breaker_a <= 0:
+        # No breaker configured: nothing limits the grid side.
+        return GridLimits(breaker_a=1e6, reserve_a=0.0, phases=limits.phases)
+    return limits
+
+
+def _padded(values: Sequence[float], n: int) -> List[float]:
+    return [float(values[i]) if i < len(values) else 0.0 for i in range(n)]
+
+
 def coordinate_flex_loads(
     sensor: Any,
     *,
@@ -252,26 +284,15 @@ def coordinate_flex_loads(
     n = len(starts)
 
     ev_runtime = _ev_runtime(sensor)
-    if ev_runtime is not None:
-        ev_runtime.request_replan = lambda: request_flex_replan(sensor)
-        _attach_box_hooks(sensor, ev_runtime)
-    ev_request = ev_runtime.build_request() if ev_runtime is not None else None
+    ev_request = _ev_request(sensor, ev_runtime)
     boiler_kwh = boiler_electric_forecast(sensor, starts)
     if ev_request is None and not boiler_kwh:
-        if ev_runtime is not None:
-            ev_runtime.publish(None)
+        _publish_ev_plan(ev_runtime, None)
         return None
 
-    limits = GridLimits(
-        breaker_a=float(options.get(CONF_GRID_BREAKER_A, DEFAULT_GRID_BREAKER_A) or 0.0),
-        reserve_a=float(options.get(CONF_GRID_RESERVE_A, DEFAULT_GRID_RESERVE_A) or 0.0),
-        phases=int(options.get(CONF_GRID_PHASES, DEFAULT_GRID_PHASES) or 3),
-    )
-    if limits.breaker_a <= 0:
-        # No breaker configured: nothing limits the grid side.
-        limits = GridLimits(breaker_a=1e6, reserve_a=0.0, phases=limits.phases)
-    solar = [float(solar_kwh[i]) if i < len(solar_kwh) else 0.0 for i in range(n)]
-    load = [float(load_kwh[i]) if i < len(load_kwh) else 0.0 for i in range(n)]
+    limits = _grid_limits(options)
+    solar = _padded(solar_kwh, n)
+    load = _padded(load_kwh, n)
     plan = plan_flex_loads(
         FlexInputs(
             slot_starts=starts,
@@ -301,7 +322,6 @@ def coordinate_flex_loads(
             ev_on_backup=ev_on_backup(options),
         )
     )
-    if ev_runtime is not None:
-        ev_runtime.publish(plan.ev_plan)
+    _publish_ev_plan(ev_runtime, plan.ev_plan)
     sensor._flex_plan = plan
     return plan
