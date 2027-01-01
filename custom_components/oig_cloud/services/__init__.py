@@ -131,9 +131,8 @@ def _validate_box_mode(value: str) -> str:
 
 def _validate_box_mode_payload(data: Dict[str, Any]) -> Dict[str, Any]:
     has_mode = data.get("mode") is not None
-    has_toggles = data.get("home_grid_v") is not None or data.get("home_grid_vi") is not None
     has_charge = data.get("charge_current") is not None
-    if not has_mode and not has_toggles and not has_charge:
+    if all(data.get(key) is None for key in ("mode", "home_grid_v", "home_grid_vi", "charge_current")):
         raise vol.Invalid(
             "At least one of mode, home_grid_v, home_grid_vi or charge_current must be provided."
         )
@@ -845,6 +844,22 @@ async def _action_set_box_mode(
         await _write_box_app_toggles(hass, entry, home_grid_v, home_grid_vi)
 
 
+async def _write_boiler_mode(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    client: Any,
+    box_id: Any,
+    mode_value: int,
+    service_data: Dict[str, Any],
+) -> None:
+    if pc.use_local_route(hass, entry, box_id, service_data):
+        await pc.async_write(hass, box_id, pc.PARAM_BOILER_MANUAL, bool(mode_value), service_data)
+        service_data[pc.ROUTE_KEY] = pc.ROUTE_LOCAL
+        return
+    await client.set_boiler_mode(str(mode_value))
+    service_data[pc.ROUTE_KEY] = pc.ROUTE_CLOUD
+
+
 async def _action_set_boiler_mode(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -867,12 +882,41 @@ async def _action_set_boiler_mode(
     )
     if mode_value is None:
         raise vol.Invalid("Neplatný režim bojleru.")
-    if pc.use_local_route(hass, entry, box_id, service_data):
-        await pc.async_write(hass, box_id, pc.PARAM_BOILER_MANUAL, bool(mode_value), service_data)
-        service_data[pc.ROUTE_KEY] = pc.ROUTE_LOCAL
+    await _write_boiler_mode(hass, entry, client, box_id, mode_value, service_data)
+
+
+async def _write_grid_delivery_mode(
+    hass: HomeAssistant,
+    client: Any,
+    box_id: str,
+    grid_mode: str,
+    local: bool,
+    service_data: Dict[str, Any],
+) -> None:
+    mode_value: Optional[int] = GRID_DELIVERY.get(grid_mode)
+    if mode_value is None:
+        raise vol.Invalid("Neplatný režim přetoků.")
+    if local:
+        await pc.async_write(hass, box_id, pc.PARAM_TO_GRID, bool(mode_value), service_data)
+    else:
+        await client.set_grid_delivery(mode_value)
+
+
+async def _write_grid_delivery_limit(
+    hass: HomeAssistant,
+    client: Any,
+    box_id: str,
+    limit: int,
+    local: bool,
+    service_data: Dict[str, Any],
+    enforce_limit_success: bool,
+) -> None:
+    if local:
+        await pc.async_write(hass, box_id, pc.PARAM_EXPORT_LIMIT, int(limit), service_data)
         return
-    await client.set_boiler_mode(str(mode_value))
-    service_data[pc.ROUTE_KEY] = pc.ROUTE_CLOUD
+    success = await client.set_grid_delivery_limit(int(limit))
+    if enforce_limit_success and not success:
+        raise vol.Invalid("Limit se nepodařilo nastavit.")
 
 
 async def _action_set_grid_delivery(
@@ -902,20 +946,11 @@ async def _action_set_grid_delivery(
     local = pc.use_local_route(hass, entry, box_id, service_data)
     service_data[pc.ROUTE_KEY] = pc.ROUTE_LOCAL if local else pc.ROUTE_CLOUD
     if grid_mode is not None:
-        mode_value: Optional[int] = GRID_DELIVERY.get(grid_mode)
-        if mode_value is None:
-            raise vol.Invalid("Neplatný režim přetoků.")
-        if local:
-            await pc.async_write(hass, box_id, pc.PARAM_TO_GRID, bool(mode_value), service_data)
-        else:
-            await client.set_grid_delivery(mode_value)
+        await _write_grid_delivery_mode(hass, client, box_id, grid_mode, local, service_data)
     if limit is not None:
-        if local:
-            await pc.async_write(hass, box_id, pc.PARAM_EXPORT_LIMIT, int(limit), service_data)
-            return
-        success = await client.set_grid_delivery_limit(int(limit))
-        if enforce_limit_success and not success:
-            raise vol.Invalid("Limit se nepodařilo nastavit.")
+        await _write_grid_delivery_limit(
+            hass, client, box_id, limit, local, service_data, enforce_limit_success
+        )
 
 
 async def _action_set_formating_mode(
@@ -1212,6 +1247,27 @@ def _make_shield_action(
     return handler
 
 
+async def _no_precheck(
+    _hass: HomeAssistant, _entry: ConfigEntry, _data: Dict[str, Any]
+) -> None:
+    """Precheck of the services that have none."""
+
+
+def _with_precheck(
+    service_name: str,
+    action: Callable[[HomeAssistant, ConfigEntry, Dict[str, Any]], Awaitable[None]],
+) -> Callable[[HomeAssistant, ConfigEntry, Dict[str, Any]], Awaitable[None]]:
+    precheck = SERVICE_PRECHECKS.get(service_name, _no_precheck)
+
+    async def checked_action(
+        hass: HomeAssistant, entry: ConfigEntry, data: Dict[str, Any]
+    ) -> None:
+        await precheck(hass, entry, data)
+        await action(hass, entry, data)
+
+    return checked_action
+
+
 def _wrap_with_shield(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -1220,12 +1276,11 @@ def _wrap_with_shield(
     action: Callable[[HomeAssistant, ConfigEntry, Dict[str, Any]], Awaitable[None]],
 ) -> Callable[[ServiceCall], Coroutine[Any, Any, None]]:
     shield_handler = _make_shield_action(hass, entry, action)
-    precheck = SERVICE_PRECHECKS.get(service_name)
+    precheck = SERVICE_PRECHECKS.get(service_name, _no_precheck)
 
     async def wrapper(call: ServiceCall) -> None:
         data: Dict[str, Any] = dict(call.data)
-        if precheck is not None:
-            await precheck(hass, entry, data)
+        await precheck(hass, entry, data)
         await shield.intercept_service_call(
             DOMAIN,
             service_name,
@@ -1242,14 +1297,9 @@ def _make_fallback_handler(
     hass: HomeAssistant,
     entry: ConfigEntry,
     action: Callable[[HomeAssistant, ConfigEntry, Dict[str, Any]], Awaitable[None]],
-    service_name: str = "",
 ) -> Callable[[ServiceCall], Coroutine[Any, Any, None]]:
-    precheck = SERVICE_PRECHECKS.get(service_name)
-
     async def handler(call: ServiceCall) -> None:
         data: Dict[str, Any] = dict(call.data)
-        if precheck is not None:
-            await precheck(hass, entry, data)
         await action(hass, entry, data)
 
     return handler
@@ -1386,7 +1436,7 @@ async def async_setup_entry_services_fallback(
         entry,
         services_to_register,
         lambda service_name, action: _make_fallback_handler(
-            hass, entry, action, service_name
+            hass, entry, _with_precheck(service_name, action)
         ),
     )
 

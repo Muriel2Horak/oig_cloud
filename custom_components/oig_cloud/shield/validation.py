@@ -109,6 +109,35 @@ def extract_api_info(service_name: str, params: Dict[str, Any]) -> Dict[str, Any
     return api_info
 
 
+def _find_target_entity(
+    shield: Any, data: Dict[str, Any], service_name: str, suffix: str
+) -> str | None:
+    _LOGGER.info("[FIND ENTITY] Hledám cloud entitu se suffixem: %s", suffix)
+    box_id = _resolve_target_box_id(shield, data, service_name)
+    if not box_id:
+        _LOGGER.warning(
+            "[OIG_CLOUD_WARNING][component=shield][corr=na][run=na] "
+            "[FIND ENTITY] box_id nelze určit, cloud entitu pro suffix '%s' nelze vybrat",
+            suffix,
+        )
+        shield._expected_entity_missing = True
+        return None
+
+    entity_id = _find_entity_by_suffix(shield, box_id, suffix)
+    if entity_id:
+        _LOGGER.info("[FIND ENTITY] Vybrána cloud entita: %s", entity_id)
+        return entity_id
+
+    _LOGGER.warning(
+        "[OIG_CLOUD_WARNING][component=shield][corr=na][run=na] "
+        "[FIND ENTITY] NENALEZENA cloud entita sensor.oig_%s_*%s",
+        box_id,
+        suffix,
+    )
+    shield._expected_entity_missing = True
+    return None
+
+
 def extract_expected_entities(
     shield: Any, service_name: str, data: Dict[str, Any]
 ) -> Dict[str, str]:
@@ -117,30 +146,7 @@ def extract_expected_entities(
     shield._expected_entity_missing = False
 
     def find_entity(suffix: str) -> str | None:
-        _LOGGER.info("[FIND ENTITY] Hledám cloud entitu se suffixem: %s", suffix)
-        box_id = _resolve_target_box_id(shield, data, service_name)
-        if not box_id:
-            _LOGGER.warning(
-                "[OIG_CLOUD_WARNING][component=shield][corr=na][run=na] "
-                "[FIND ENTITY] box_id nelze určit, cloud entitu pro suffix '%s' nelze vybrat",
-                suffix,
-            )
-            shield._expected_entity_missing = True
-            return None
-
-        entity_id = _find_entity_by_suffix(shield, box_id, suffix)
-        if entity_id:
-            _LOGGER.info("[FIND ENTITY] Vybrána cloud entita: %s", entity_id)
-            return entity_id
-
-        _LOGGER.warning(
-            "[OIG_CLOUD_WARNING][component=shield][corr=na][run=na] "
-            "[FIND ENTITY] NENALEZENA cloud entita sensor.oig_%s_*%s",
-            box_id,
-            suffix,
-        )
-        shield._expected_entity_missing = True
-        return None
+        return _find_target_entity(shield, data, service_name, suffix)
 
     if service_name == "oig_cloud.set_formating_mode":
         return _expected_formating_mode()
@@ -259,15 +265,95 @@ def _expected_formating_mode() -> Dict[str, str]:
     return {fake_entity_id: "completed_after_timeout"}
 
 
+def _is_charge_current_step(data: Dict[str, Any], box_mode_step: Any) -> bool:
+    if box_mode_step == "charge":
+        return True
+    return (
+        data.get("charge_current") is not None
+        and data.get("mode") is None
+        and not any(k in data for k in ("home_grid_v", "home_grid_vi"))
+    )
+
+
+def _expected_main_mode(
+    shield: Any,
+    mode_raw: str,
+    box_mode_step: Any,
+    find_entity: Callable[[str], Optional[str]],
+) -> Dict[str, Any]:
+    mode_key = normalize_value(mode_raw)
+    mode_mapping = {
+        "home1": HOME_1_LABEL,
+        "home2": HOME_2_LABEL,
+        "home3": HOME_3_LABEL,
+        "homeups": HOME_UPS_LABEL,
+        "0": HOME_1_LABEL,
+        "1": HOME_2_LABEL,
+        "2": HOME_3_LABEL,
+        "3": HOME_UPS_LABEL,
+    }
+    expected_value = mode_mapping.get(mode_key, mode_raw)
+    entity_id = find_entity("_box_prms_mode")
+    if entity_id:
+        shield.last_checked_entity_id = entity_id
+        state = shield.hass.states.get(entity_id)
+        current = normalize_value(state.state if state else None)
+        expected = normalize_value(expected_value)
+        _LOGGER.debug("[extract] box_mode step='%s' | current='%s' expected='%s'", box_mode_step or "standalone", current, expected)
+        if current != expected:
+            return {entity_id: expected_value}
+    return {}
+
+
+def _expected_app_toggles(
+    shield: Any,
+    data: Dict[str, Any],
+    box_mode_step: Any,
+    find_entity: Callable[[str], Optional[str]],
+) -> Dict[str, Any]:
+    entity_id = find_entity("_box_prm2_app")
+    if not entity_id:
+        raise vol.Invalid("box_prm2_app sensor not found — cannot verify supplementary toggle state")
+    shield.last_checked_entity_id = entity_id
+    state = shield.hass.states.get(entity_id)
+    if not state or state.state in (None, "unknown", "unavailable", ""):
+        raise vol.Invalid(
+            f"box_prm2_app sensor is {state.state if state else 'unavailable'} — "
+            "cannot perform supplementary toggle operation without current state"
+        )
+    try:
+        current_raw = int(float(state.state))
+    except (ValueError, TypeError) as e:
+        raise vol.Invalid(f"box_prm2_app sensor has invalid state '{state.state}': {e}")
+    home_grid_v = data.get("home_grid_v")
+    home_grid_vi = data.get("home_grid_vi")
+
+    # If no toggles specified (both None), preserve current state
+    if home_grid_v is None and home_grid_vi is None:
+        if current_raw == 4:
+            # Flexibilita mode - cannot modify, skip
+            return {}
+        # No change requested, skip
+        return {}
+
+    try:
+        expected_app_value = build_app_value(home_grid_v, home_grid_vi, current_raw)
+    except ValueError as e:
+        raise vol.Invalid(f"Cannot compute supplementary app value: {e}")
+    if expected_app_value == 4:
+        raise vol.Invalid("Flexibilita mode (app=4) is active — cannot modify supplementary toggles")
+    if current_raw == expected_app_value:
+        _LOGGER.info("[extract] box_mode app již je %s - přeskakuji", expected_app_value)
+        return {}
+    _LOGGER.debug("[extract] box_mode app step='%s' | current=%s expected=%s", box_mode_step or "standalone", current_raw, expected_app_value)
+    return {entity_id: expected_app_value}
+
+
 def _expected_box_mode(
     shield: Any, data: Dict[str, Any], find_entity: Callable[[str], Optional[str]]
 ) -> Dict[str, Any]:
     box_mode_step = data.get("_box_mode_step")
-    if box_mode_step == "charge" or (
-        data.get("charge_current") is not None
-        and data.get("mode") is None
-        and not any(k in data for k in ("home_grid_v", "home_grid_vi"))
-    ):
+    if _is_charge_current_step(data, box_mode_step):
         return _expected_charge_current(shield, data)
     mode_raw = str(data.get("mode") or "").strip()
     has_mode = bool(mode_raw and mode_raw.lower() != "none")
@@ -278,66 +364,10 @@ def _expected_box_mode(
         raise vol.Invalid("App step requires home_grid_v or home_grid_vi toggle to be specified")
 
     if has_mode and box_mode_step != "app":
-        mode_key = normalize_value(mode_raw)
-        mode_mapping = {
-            "home1": HOME_1_LABEL,
-            "home2": HOME_2_LABEL,
-            "home3": HOME_3_LABEL,
-            "homeups": HOME_UPS_LABEL,
-            "0": HOME_1_LABEL,
-            "1": HOME_2_LABEL,
-            "2": HOME_3_LABEL,
-            "3": HOME_UPS_LABEL,
-        }
-        expected_value = mode_mapping.get(mode_key, mode_raw)
-        entity_id = find_entity("_box_prms_mode")
-        if entity_id:
-            shield.last_checked_entity_id = entity_id
-            state = shield.hass.states.get(entity_id)
-            current = normalize_value(state.state if state else None)
-            expected = normalize_value(expected_value)
-            _LOGGER.debug("[extract] box_mode step='%s' | current='%s' expected='%s'", box_mode_step or "standalone", current, expected)
-            if current != expected:
-                return {entity_id: expected_value}
-        return {}
+        return _expected_main_mode(shield, mode_raw, box_mode_step, find_entity)
 
     if (has_mode and box_mode_step == "app") or (not has_mode and has_toggles):
-        entity_id = find_entity("_box_prm2_app")
-        if not entity_id:
-            raise vol.Invalid("box_prm2_app sensor not found — cannot verify supplementary toggle state")
-        shield.last_checked_entity_id = entity_id
-        state = shield.hass.states.get(entity_id)
-        if not state or state.state in (None, "unknown", "unavailable", ""):
-            raise vol.Invalid(
-                f"box_prm2_app sensor is {state.state if state else 'unavailable'} — "
-                "cannot perform supplementary toggle operation without current state"
-            )
-        try:
-            current_raw = int(float(state.state))
-        except (ValueError, TypeError) as e:
-            raise vol.Invalid(f"box_prm2_app sensor has invalid state '{state.state}': {e}")
-        home_grid_v = data.get("home_grid_v")
-        home_grid_vi = data.get("home_grid_vi")
-
-        # If no toggles specified (both None), preserve current state
-        if home_grid_v is None and home_grid_vi is None:
-            if current_raw == 4:
-                # Flexibilita mode - cannot modify, skip
-                return {}
-            # No change requested, skip
-            return {}
-
-        try:
-            expected_app_value = build_app_value(home_grid_v, home_grid_vi, current_raw)
-        except ValueError as e:
-            raise vol.Invalid(f"Cannot compute supplementary app value: {e}")
-        if expected_app_value == 4:
-            raise vol.Invalid("Flexibilita mode (app=4) is active — cannot modify supplementary toggles")
-        if current_raw == expected_app_value:
-            _LOGGER.info("[extract] box_mode app již je %s - přeskakuji", expected_app_value)
-            return {}
-        _LOGGER.debug("[extract] box_mode app step='%s' | current=%s expected=%s", box_mode_step or "standalone", current_raw, expected_app_value)
-        return {entity_id: expected_app_value}
+        return _expected_app_toggles(shield, data, box_mode_step, find_entity)
 
     return {}
 

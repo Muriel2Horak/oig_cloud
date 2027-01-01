@@ -139,8 +139,12 @@ def _get_timeout_minutes(service_name: str) -> int:
     return 2 if service_name == "oig_cloud.set_formating_mode" else TIMEOUT_MINUTES
 
 
+def _step_params(info: Dict[str, Any]) -> Dict[str, Any]:
+    return info.get("params") or {}
+
+
 async def _handle_timeout(shield: Any, service_name: str, info: Dict[str, Any]) -> None:
-    _stop_watching(info.get("params") or {})
+    _stop_watching(_step_params(info))
     if service_name == "oig_cloud.set_formating_mode":
         _LOGGER.info(
             "[OIG Shield] Formating mode dokončeno po 2 minutách (automaticky)"
@@ -183,12 +187,7 @@ async def _handle_timeout(shield: Any, service_name: str, info: Dict[str, Any]) 
             "original_states": info.get("original_states", {}),
         },
     )
-    if _cloud_retry_allowed(service_name, info):
-        retries = getattr(shield, "cloud_retries", None)
-        if retries is None:
-            retries = []
-            shield.cloud_retries = retries
-        retries.append((service_name, info))
+    _plan_cloud_retry(shield, service_name, info)
     await emit_shield_decision_event(
         shield,
         event_name="shield_call_timeout",
@@ -219,6 +218,18 @@ def _cloud_retry_allowed(service_name: str, info: Dict[str, Any]) -> bool:
     if params.get("_box_mode_step") == "charge" or params.get("charge_current") is not None:
         return False
     return info.get("call") is not None
+
+
+def _plan_cloud_retry(shield: Any, service_name: str, info: Dict[str, Any]) -> bool:
+    """Remember a failed local write for the cloud; False when it has no cloud twin."""
+    if not _cloud_retry_allowed(service_name, info):
+        return False
+    retries = getattr(shield, "cloud_retries", None)
+    if retries is None:
+        retries = []
+        shield.cloud_retries = retries
+    retries.append((service_name, info))
+    return True
 
 
 async def _dispatch_cloud_retries(shield: Any) -> None:
@@ -432,15 +443,18 @@ async def _process_pending_service(
         return True
 
     if _entities_match(shield, service_name, info, timeout_minutes):
-        if not _mode_applied(shield, info):
-            return False
-        await _handle_entity_completion(shield, service_name, info)
-        return True
+        return await _complete_applied_step(shield, service_name, info)
 
-    if (info.get("params") or {}).get(WRITES_KEY):
-        return await _check_proxy_acceptance(shield, service_name, info)
+    return await _check_proxy_acceptance(shield, service_name, info)
 
-    return False
+
+async def _complete_applied_step(
+    shield: Any, service_name: str, info: Dict[str, Any]
+) -> bool:
+    if not _mode_applied(shield, info):
+        return False
+    await _handle_entity_completion(shield, service_name, info)
+    return True
 
 
 # Home UPS with a charge current: the box reports the new mode at the START of
@@ -561,8 +575,10 @@ async def _check_proxy_acceptance(
     result sends the write once more, then the step goes to the cloud (where it
     can) or fails, instead of holding the queue until the 15-minute timeout.
     """
-    params = info["params"]
-    writes = params[WRITES_KEY]
+    params = _step_params(info)
+    writes = params.get(WRITES_KEY)
+    if not writes:  # a cloud write has no proxy result
+        return False
     record = getattr(shield, "record_proxy_result", None)
     if callable(record):  # also covers a result that came before the listener
         record(shield.hass.states.get(PROXY_RESULT_ENTITY_ID))
@@ -573,27 +589,7 @@ async def _check_proxy_acceptance(
     waiting = [w for w, outcome in outcomes if outcome is None]
 
     if not failed and not waiting:
-        if params.get("_await_readback"):
-            # Home UPS before a charge current: the box resets the current at the
-            # end of applying the mode (inverter command MUCHGC0500), after it
-            # acknowledges the mode. Only the mode readback may release the
-            # charge step.
-            return False
-        _LOGGER.info("[SHIELD CHECK] ✅ %s: box acknowledged %s", service_name, _describe(writes))
-        await shield._log_event(
-            "completed",
-            service_name,
-            {"params": params, "entities": info["entities"],
-             "original_states": info.get("original_states", {})},
-            reason="Box potvrdil přijetí nastavení",
-        )
-        await shield._log_event(
-            "released",
-            service_name,
-            {"params": params, "entities": info["entities"]},
-            reason="Semafor uvolněn – box nastavení přijal",
-        )
-        return True
+        return await _complete_acknowledged_step(shield, service_name, info)
 
     if not failed:
         if time.time() - max(w[6] for w in waiting) < PROXY_ACCEPT_WINDOW_S:
@@ -605,44 +601,81 @@ async def _check_proxy_acceptance(
         params[USED_RESULTS_KEY] = used + tuple(
             event_id for w in failed for event_id in failed_result_ids(w, results, used)
         )
-        _LOGGER.warning(
-            "[OIG Shield] Box did not take %s, sending it again through the proxy",
-            _describe(failed),
-        )
-        await shield._log_event(
-            "change_requested",
-            service_name,
-            {"params": params, "entities": info["entities"]},
-            reason="Box nastavení nepřijal – posílám znovu přes proxy",
-        )
-        for write in failed:
-            try:
-                await async_write(shield.hass, write[0], write[1], write[2], params)
-            except HomeAssistantError as err:  # judged by its result like any write
-                _LOGGER.warning("[OIG Shield] Proxy resend failed: %s", err)
-        schedule_acceptance_check(shield)
+        await _resend_writes(shield, service_name, info, failed)
         return False
 
+    await _fail_proxy_step(shield, service_name, info, failed)
+    return True
+
+
+async def _complete_acknowledged_step(
+    shield: Any, service_name: str, info: Dict[str, Any]
+) -> bool:
+    params = info["params"]
+    if params.get("_await_readback"):
+        # Home UPS before a charge current: the box resets the current at the
+        # end of applying the mode (inverter command MUCHGC0500), after it
+        # acknowledges the mode. Only the mode readback may release the
+        # charge step.
+        return False
+    _LOGGER.info(
+        "[SHIELD CHECK] ✅ %s: box acknowledged %s", service_name, _describe(params[WRITES_KEY])
+    )
+    await shield._log_event(
+        "completed",
+        service_name,
+        {"params": params, "entities": info["entities"],
+         "original_states": info.get("original_states", {})},
+        reason="Box potvrdil přijetí nastavení",
+    )
+    await shield._log_event(
+        "released",
+        service_name,
+        {"params": params, "entities": info["entities"]},
+        reason="Semafor uvolněn – box nastavení přijal",
+    )
+    return True
+
+
+async def _resend_writes(
+    shield: Any, service_name: str, info: Dict[str, Any], failed: list[tuple]
+) -> None:
+    params = info["params"]
+    _LOGGER.warning(
+        "[OIG Shield] Box did not take %s, sending it again through the proxy",
+        _describe(failed),
+    )
+    await shield._log_event(
+        "change_requested",
+        service_name,
+        {"params": params, "entities": info["entities"]},
+        reason="Box nastavení nepřijal – posílám znovu přes proxy",
+    )
+    for write in failed:
+        try:
+            await async_write(shield.hass, write[0], write[1], write[2], params)
+        except HomeAssistantError as err:  # judged by its result like any write
+            _LOGGER.warning("[OIG Shield] Proxy resend failed: %s", err)
+    schedule_acceptance_check(shield)
+
+
+async def _fail_proxy_step(
+    shield: Any, service_name: str, info: Dict[str, Any], failed: list[tuple]
+) -> None:
     _LOGGER.warning(
         "[OIG Shield] Box did not take %s after a resend (%s)", service_name, _describe(failed)
     )
-    if _cloud_retry_allowed(service_name, info):
-        retries = getattr(shield, "cloud_retries", None)
-        if retries is None:
-            retries = []
-            shield.cloud_retries = retries
-        retries.append((service_name, info))
+    if _plan_cloud_retry(shield, service_name, info):
         reason = "Box nastavení přes proxy nepřijal – zkusím cloud"
     else:
         reason = "Box nastavení nepřijal (jde jen přes proxy)"
     await shield._log_event(
         "timeout",
         service_name,
-        {"params": params, "entities": info["entities"],
+        {"params": info["params"], "entities": info["entities"],
          "original_states": info.get("original_states", {})},
         reason=reason,
     )
-    return True
 
 
 def _check_power_monitor(shield: Any, info: Dict[str, Any]) -> bool:
@@ -900,6 +933,21 @@ def _should_reject_completion_due_to_telemetry_lag(
     return False
 
 
+def _rounded_pair(
+    expected_value: Any, current_value: Any, digits: Optional[int] = None
+) -> Optional[Tuple[str, str]]:
+    """Both values rounded for a numeric comparison, or None when either is not a number."""
+    if not (_is_numeric_value(expected_value) and _is_numeric_value(current_value)):
+        return None
+    try:
+        return (
+            str(round(float(expected_value), digits)),
+            str(round(float(current_value), digits)),
+        )
+    except (ValueError, TypeError):
+        return None
+
+
 def _normalize_entity_values(
     shield: Any,
     entity_id: str,
@@ -915,31 +963,18 @@ def _normalize_entity_values(
     """
     if entity_id and entity_id.endswith("_invertor_prm1_p_max_feed_grid"):
         # For limit entity, prefer numeric comparison
-        expected_is_numeric = _is_numeric_value(expected_value)
-        current_is_numeric = _is_numeric_value(current_value)
-
-        if expected_is_numeric and current_is_numeric:
-            try:
-                return (
-                    str(round(float(expected_value))),
-                    str(round(float(current_value))),
-                )
-            except (ValueError, TypeError):
-                pass
+        whole = _rounded_pair(expected_value, current_value)
+        if whole is not None:
+            return whole
         # Fall through to string comparison if numeric fails
         # Use empty string for unavailable current values
         safe_current = "" if _is_unavailable_value(current_value) else str(current_value or "")
         return (str(expected_value), safe_current)
 
     # Proxy numbers report floats ("121.0") for integer targets ("121").
-    if _is_numeric_value(expected_value) and _is_numeric_value(current_value):
-        try:
-            return (
-                str(round(float(expected_value), 3)),
-                str(round(float(current_value), 3)),
-            )
-        except (ValueError, TypeError):
-            pass
+    rounded = _rounded_pair(expected_value, current_value, 3)
+    if rounded is not None:
+        return rounded
 
     norm_expected = shield._normalize_value(expected_value)
     norm_current = shield._normalize_value(current_value)
