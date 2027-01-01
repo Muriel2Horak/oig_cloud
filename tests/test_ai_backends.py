@@ -625,9 +625,11 @@ class _TextResp(_ErrResp):
     def __init__(self, text):
         super().__init__(200, None)
         raw = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
+        # Like a network stream: a read returns only the part that has arrived.
+        parts = [raw[:25], raw[25:]]
 
         async def read(_limit):
-            return raw
+            return parts.pop(0) if parts else b""
 
         self.content = type("_Content", (), {"read": staticmethod(read)})()
 

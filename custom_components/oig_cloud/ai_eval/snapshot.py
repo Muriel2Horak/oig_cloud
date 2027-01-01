@@ -290,15 +290,13 @@ def _flex_hours_by_day(hourly: List[Dict[str, Any]], today: date) -> Dict[int, L
 
 def _cheapest_flex_window(rows: List[_FlexHour]) -> Optional[Tuple[float, List[_FlexHour]]]:
     """(average price, hours) of the first cheapest uninterrupted window."""
-    best: Optional[Tuple[float, List[_FlexHour]]] = None
+    windows: List[Tuple[float, List[_FlexHour]]] = []
     for i in range(len(rows) - WINDOW_HOURS + 1):
         chunk = rows[i:i + WINDOW_HOURS]
         if chunk[-1][0]["_dt"] - chunk[0][0]["_dt"] != timedelta(hours=WINDOW_HOURS - 1):
             continue
-        avg = sum(c[1] for c in chunk) / WINDOW_HOURS
-        if best is None or avg < best[0]:
-            best = (avg, chunk)
-    return best
+        windows.append((sum(c[1] for c in chunk) / WINDOW_HOURS, chunk))
+    return min(windows, key=lambda window: window[0], default=None)
 
 
 def _flex_windows(hourly: List[Dict[str, Any]], today: date) -> Dict[str, Any]:

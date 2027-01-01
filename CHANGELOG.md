@@ -77,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The AI evaluation got no answer on Groq's free plan: the request was larger than its tokens-per-minute
   limit (HTTP 413) and the fallback `groq/compound-mini` was shut down. The answer now has a stated
   limit, a refused question is asked again in fewer words, and `openai/gpt-oss-20b` is the fallback.
+  An answer that arrived in several parts was cut after the first one and thrown away; it is read whole.
 - **Every ČHMÚ warning in the country was shown as local.** ČHMÚ sends district codes and no
   geometry, and any code counted as a match. A warning is now local only when it was issued for
   the district (ORP) the home lies in and for its altitude. The district is found from boundaries

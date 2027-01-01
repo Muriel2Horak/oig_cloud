@@ -270,6 +270,17 @@ async def _provider_token_numbers(resp: Any) -> str:
     return " ".join(found) or "-"
 
 
+async def _read_body(stream: Any, limit: int) -> bytes:
+    """The body up to ``limit`` bytes; one read() returns only what has arrived."""
+    body = b""
+    while len(body) < limit:
+        chunk = await stream.read(limit - len(body))
+        if not chunk:
+            break
+        body += chunk
+    return body
+
+
 def _validated_task(task: str) -> str:
     if not isinstance(task, str) or task not in ALLOWED_TASKS:
         raise ValueError("unknown AI task")
@@ -495,7 +506,7 @@ class OpenAiCompatBackend:
                     content_length = resp.headers.get("Content-Length")
                     if content_length is not None and int(content_length) > MAX_TEXT_RESPONSE_BYTES:
                         return None, "invalid_response"
-                    raw_body = await resp.content.read(MAX_TEXT_RESPONSE_BYTES + 1)
+                    raw_body = await _read_body(resp.content, MAX_TEXT_RESPONSE_BYTES + 1)
                     if len(raw_body) > MAX_TEXT_RESPONSE_BYTES:
                         return None, "invalid_response"
                     body = json.loads(raw_body)

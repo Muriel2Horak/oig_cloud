@@ -90,11 +90,14 @@ class _FakeResponse:
         self.headers = {}
         self.content = self
         self.max_read = None
+        self._sent = 0
 
     async def read(self, size=-1):
         self.max_read = size
-        raw = json.dumps(self._body).encode()
-        return raw if size < 0 else raw[:size]
+        raw = json.dumps(self._body).encode()[self._sent:]
+        part = raw if size < 0 else raw[:size]
+        self._sent += len(part)
+        return part
 
     async def json(self):
         return self._body
