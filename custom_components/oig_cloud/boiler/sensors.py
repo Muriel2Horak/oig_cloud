@@ -1,7 +1,7 @@
 """Senzory pro bojlerový modul."""
 
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -78,12 +78,18 @@ class _SensorReadAdapter:
     def get_temperatures(self) -> dict[str, Any]:
         # The coordinator data arrives only after the first refresh, which builds
         # the profile and the plan and can take minutes after a start or reload.
-        return self._fallback_data().get("temperatures") or self._live_temperatures()
+        return self._fallback_or_live("temperatures", self._live_temperatures)
 
     def get_energy_state(self) -> dict[str, Any]:
-        energy_state = self._fallback_data().get("energy_state")
-        if energy_state:
-            return energy_state
+        return self._fallback_or_live("energy_state", self._live_energy_state)
+
+    def _fallback_or_live(
+        self, key: str, read_live: Callable[[], dict[str, Any]]
+    ) -> dict[str, Any]:
+        """The coordinator's value, else the one read live (only when it is needed)."""
+        return self._fallback_data().get(key) or read_live()
+
+    def _live_energy_state(self) -> dict[str, Any]:
         temperatures = self._live_temperatures()
         if not temperatures:
             return {}
