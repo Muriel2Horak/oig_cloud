@@ -127,12 +127,12 @@ export class OigApp extends LitElement {
 
   /** Unit A-FE: tabs filtered by module enable flags (Toky/Nastavení are core, always shown). */
   private get visibleTabs(): Tab[] {
-    return DEFAULT_TABS.filter((tab) => {
-      if (tab.id === 'pricing') return this.enablePricing;
-      if (tab.id === 'boiler') return this.enableBoiler;
-      if (tab.id === 'ev') return this.enableEv;
-      return true;
-    });
+    const enabled: Partial<Record<string, boolean>> = {
+      pricing: this.enablePricing,
+      boiler: this.enableBoiler,
+      ev: this.enableEv,
+    };
+    return DEFAULT_TABS.filter((tab) => enabled[tab.id] ?? true);
   }
 
   private get visibleDashboardTiles(): ResolvedTile[] {
@@ -720,10 +720,7 @@ export class OigApp extends LitElement {
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
-    if (this.evRefreshTimer != null) {
-      window.clearInterval(this.evRefreshTimer);
-      this.evRefreshTimer = null;
-    }
+    this.stopEvRefresh();
     window.removeEventListener('pageshow', this.onPageShow);
     document.removeEventListener('visibilitychange', this.onDocumentVisibilityChange);
     window.removeEventListener('keydown', this.onSimulatorKeydown);
@@ -1080,7 +1077,13 @@ export class OigApp extends LitElement {
           if (document.visibilityState !== 'hidden') void this.loadEvDataAsync();
         }, 60_000);
       }
-    } else if (this.evRefreshTimer != null) {
+    } else {
+      this.stopEvRefresh();
+    }
+  }
+
+  private stopEvRefresh(): void {
+    if (this.evRefreshTimer != null) {
       window.clearInterval(this.evRefreshTimer);
       this.evRefreshTimer = null;
     }
@@ -1540,6 +1543,23 @@ export class OigApp extends LitElement {
   }
 
   // ==========================================================================
+  // CAR TAB RENDER HELPERS
+  // ==========================================================================
+
+  private evTabClass(): string {
+    return this.activeTab === 'ev' ? 'active' : '';
+  }
+
+  /** The car tab is mounted only while it is open. */
+  private renderEvTab() {
+    if (this.activeTab !== 'ev') return nothing;
+    return html`
+                 <oig-ev-tab .data=${this.evData} ?loading=${this.evLoading}
+                   @oig-ev-refresh=${() => void this.loadEvDataAsync()}></oig-ev-tab>
+               `;
+  }
+
+  // ==========================================================================
   // RENDER
   // ==========================================================================
 
@@ -1698,11 +1718,8 @@ export class OigApp extends LitElement {
              </div>
 
              <!-- ===== CAR TAB ===== -->
-             <div class="tab-content ${this.activeTab === 'ev' ? 'active' : ''}">
-               ${this.activeTab === 'ev' ? html`
-                 <oig-ev-tab .data=${this.evData} ?loading=${this.evLoading}
-                   @oig-ev-refresh=${() => void this.loadEvDataAsync()}></oig-ev-tab>
-               ` : nothing}
+             <div class="tab-content ${this.evTabClass()}">
+               ${this.renderEvTab()}
              </div>
 
              <!-- ===== SETTINGS TAB ===== -->

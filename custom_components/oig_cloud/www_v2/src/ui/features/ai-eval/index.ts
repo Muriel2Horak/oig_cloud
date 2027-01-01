@@ -241,25 +241,7 @@ export class OigAiEvalTile extends LitElement {
       </div>
       ${this.refreshNote ? html`<div class="ai-refresh-note" data-testid="ai-refresh-note">${this.refreshNote}</div>` : nothing}
 
-      ${d.report ? this.renderReport(d.report) : html`
-        ${d.status === 'ok' ? html`
-          <div class="ai-eval-ok">✓ ${aiEvalT('ai_eval.all_ok', this.evalLang)}</div>
-        ` : nothing}
-
-        ${d.reportFakta ? html`
-          <div class="ai-eval-section">
-            <div class="ai-eval-section-heading">${aiEvalT('ai_eval.fakta_heading', this.evalLang)}</div>
-            <div class="ai-eval-content">${d.reportFakta}</div>
-          </div>
-        ` : nothing}
-
-        ${d.reportLidsky ? html`
-          <div class="ai-eval-section">
-            <div class="ai-eval-section-heading">${aiEvalT('ai_eval.lidsky_heading', this.evalLang)}</div>
-            <div class="ai-eval-content">${d.reportLidsky}</div>
-          </div>
-        ` : nothing}
-      `}
+      ${d.report ? this.renderReport(d.report) : this.renderTextReport(d)}
 
       ${d.ledger ? html`
         <button class="ai-eval-ledger-toggle" @click=${this.toggleLedger}>
@@ -312,6 +294,29 @@ export class OigAiEvalTile extends LitElement {
     this.refreshTimer = null;
     this.refreshing = false;
     this.refreshNote = note;
+  }
+
+  /** Report of a sensor without structured advice: the two plain texts, or "all ok". */
+  private renderTextReport(d: AiEvalData) {
+    return html`
+        ${d.status === 'ok' ? html`
+          <div class="ai-eval-ok">✓ ${aiEvalT('ai_eval.all_ok', this.evalLang)}</div>
+        ` : nothing}
+
+        ${d.reportFakta ? html`
+          <div class="ai-eval-section">
+            <div class="ai-eval-section-heading">${aiEvalT('ai_eval.fakta_heading', this.evalLang)}</div>
+            <div class="ai-eval-content">${d.reportFakta}</div>
+          </div>
+        ` : nothing}
+
+        ${d.reportLidsky ? html`
+          <div class="ai-eval-section">
+            <div class="ai-eval-section-heading">${aiEvalT('ai_eval.lidsky_heading', this.evalLang)}</div>
+            <div class="ai-eval-content">${d.reportLidsky}</div>
+          </div>
+        ` : nothing}
+      `;
   }
 
   private renderReport(r: AiReport) {
