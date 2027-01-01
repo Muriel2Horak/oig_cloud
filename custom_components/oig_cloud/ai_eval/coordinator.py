@@ -655,13 +655,22 @@ class AiEvalCoordinator:
         fp = snapshot.fingerprint(snap)
         has_plan = bool(snap.get("hodiny"))
 
-        anomaly_block = ""
+        anomaly_blocks = [""]
         if notable_events:
-            indices = detector.event_snapshot_indices(events, n, win=5)
-            detail_csv = payload.format_detail(grid, indices, label)
-            cur_from = dt_util.as_local(start_time).strftime("%H:%M")
-            cur_to = now_local.strftime("%H:%M")
-            anomaly_block = _anomaly_block(notable_events, detail_csv, ledger_str, cur_from, cur_to)
+            # Free AI plans refuse a long question (Groq: 7,000-8,000 tokens a
+            # minute), so shorter versions follow: fewer rows, then no rows.
+            span = (dt_util.as_local(start_time).strftime("%H:%M"), now_local.strftime("%H:%M"))
+            anomaly_blocks = [
+                _anomaly_block(
+                    notable_events,
+                    payload.format_detail(grid, detector.event_snapshot_indices(seen, n, win=win), label),
+                    ledger.format_for_prompt(self._ledger_entries[-entries:]),
+                    *span,
+                )
+                for seen, win, entries in (
+                    (events, 5, ledger.MAX_ENTRIES), (notable_events[-4:], 1, 10), ([], 0, 10)
+                )
+            ]
 
         advice_due = self._take_advice_due(has_plan, now_local, fp)
 
@@ -671,9 +680,10 @@ class AiEvalCoordinator:
             await self._save(now, ledger_str, 0, outcome="quiet")
             return
 
-        user_message = payload.assemble_advice(snapshot.render_snapshot(snap), anomaly_block)
-
-        answer = await self._ask_ai(user_message)
+        situation = snapshot.render_snapshot(snap)
+        answer = await self._ask_ai(
+            [payload.assemble_advice(situation, block) for block in anomaly_blocks]
+        )
         if answer is None:
             # Silent-death guard: keep the previous report, but make the failed
             # attempt visible instead of looking like a quiet hour.
@@ -725,11 +735,11 @@ class AiEvalCoordinator:
             self._kept.get("advice_fingerprint"), fingerprint,
         ))
 
-    async def _ask_ai(self, user_message: str) -> Optional[str]:
+    async def _ask_ai(self, versions: List[str]) -> Optional[str]:
         from .ai_client import generate_eval_report
         t_ai = time.monotonic()
         answer = await generate_eval_report(
-            self.hass, self.config_entry, payload.ADVISOR_SYSTEM_PROMPT, user_message
+            self.hass, self.config_entry, payload.ADVISOR_SYSTEM_PROMPT, versions
         )
         self._timing["ai"] = time.monotonic() - t_ai
         return answer

@@ -68,12 +68,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Advice runs at 06, 14 and 20 h, when warnings, tomorrow's prices, the solar forecast or the
   chosen sensors change, on anomalies, and on demand with the tile's "Obnovit" button (at most
   once per 5 minutes, admin-only `POST /api/oig_cloud/{box}/ai/eval/refresh`).
-- The Groq model chain drops `qwen/qwen3.6-27b`, which now answers 404 `model_not_found`.
+- The Groq model chain is `qwen/qwen3.8-27b`, then `openai/gpt-oss-20b`; the models Groq shut down are gone.
 - Dashboard build tooling moved to vite 7 and vitest 4 (npm audit: 23 advisories, 2 critical, down
   to 7 moderate in lint tooling). The build keeps the previous browser target, so older Home
   Assistant app webviews still load the dashboard.
 
 ### Fixed
+- The AI evaluation got no answer on Groq's free plan: the request was larger than its tokens-per-minute
+  limit (HTTP 413) and the fallback `groq/compound-mini` was shut down. The answer now has a stated
+  limit, a refused question is asked again in fewer words, and `openai/gpt-oss-20b` is the fallback.
 - **Every ČHMÚ warning in the country was shown as local.** ČHMÚ sends district codes and no
   geometry, and any code counted as a match. A warning is now local only when it was issued for
   the district (ORP) the home lies in and for its altitude. The district is found from boundaries

@@ -136,6 +136,8 @@ Přes proxy jdou i dvě věci, které cloud neumí:
   příkaz určen.
 - Skok odběru během plánovaného nabíjení v režimu Home UPS už AI nehlásí jako „velký spotřebič“
   a nabíjení baterie neplete s vybíjením.
+- AI hodnocení s bezplatným Groqem mlčelo, protože dotaz přesahoval jeho limit velikosti a záložní model
+  Groq mezitím vypnul. Dotaz se teď v případě potřeby zkrátí a záložní model je nový.
 - Hodinový běh AI se po startu spouštěl dvakrát naráz a poskytovatel jedno volání odmítal.
 - Z řetězce modelů Groq zmizel `qwen/qwen3.6-27b`, který Groq už nenabízí (vracel 404).
 - Nástroje pro sestavení dashboardu přešly na vite 7 a vitest 4 kvůli bezpečnostním opravám.

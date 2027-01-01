@@ -123,7 +123,8 @@ async def test_flow_produces_store_with_frozen_keys(monkeypatch):
 
     monkeypatch.setattr(coordinator, "_fetch_history", fake_fetch_history)
 
-    async def fake_generate_eval_report(hass, entry, system_prompt, user_message):
+    async def fake_generate_eval_report(hass, entry, system_prompt, versions):
+        user_message = versions[0]
         return "FAKTA:\n- nic mimořádného\n\nLIDSKY:\n- vše v pořádku"
 
     ai_client_mod = sys.modules["custom_components.oig_cloud.ai_eval.ai_client"]
@@ -191,7 +192,8 @@ async def test_generate_eval_report_none_records_a_failed_attempt(monkeypatch):
 
     monkeypatch.setattr(coordinator, "_fetch_history", fake_fetch_history)
 
-    async def fake_generate_eval_report(hass, entry, system_prompt, user_message):
+    async def fake_generate_eval_report(hass, entry, system_prompt, versions):
+        user_message = versions[0]
         return None
 
     ai_client_mod = sys.modules["custom_components.oig_cloud.ai_eval.ai_client"]
@@ -265,7 +267,8 @@ async def test_notable_anomaly_calls_publish_with_notable_true(monkeypatch):
 
     monkeypatch.setattr(coordinator, "_fetch_history", fake_fetch_history)
 
-    async def fake_generate_eval_report(hass, entry, system_prompt, user_message):
+    async def fake_generate_eval_report(hass, entry, system_prompt, versions):
+        user_message = versions[0]
         return "FAKTA:\n- skok sítě\n\nLIDSKY:\n- pozor"
 
     ai_client_mod = sys.modules["custom_components.oig_cloud.ai_eval.ai_client"]
@@ -318,7 +321,8 @@ async def test_quiet_hour_writes_ok_status_without_calling_ai(monkeypatch):
 
     ai_calls = []
 
-    async def fake_ai(hass, entry, system_prompt, user_message):
+    async def fake_ai(hass, entry, system_prompt, versions):
+        user_message = versions[0]
         ai_calls.append(True)
         return "FAKTA:\n- x\n\nLIDSKY:\n- y"
     monkeypatch.setattr(sys.modules["custom_components.oig_cloud.ai_eval.ai_client"],
@@ -474,7 +478,8 @@ def _wire(monkeypatch, coordinator, states, timeline, ai_answer, ai_calls, publi
         return {"timeline": timeline, "cost_tile": {}}
     monkeypatch.setattr(coordinator, "_fetch_precomputed", fake_fetch_precomputed)
 
-    async def fake_ai(hass, entry, system_prompt, user_message):
+    async def fake_ai(hass, entry, system_prompt, versions):
+        user_message = versions[0]
         ai_calls.append((system_prompt, user_message))
         return ai_answer
     monkeypatch.setattr(sys.modules["custom_components.oig_cloud.ai_eval.ai_client"],
@@ -833,3 +838,38 @@ async def test_hourly_tick_rearms_the_timer_and_a_requested_refresh_does_not(mon
     await coord._async_on_tick(datetime.now(timezone.utc))
     assert len(ticks) == 2 and len(armed) == 1
     assert coord._tick_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_an_anomaly_run_offers_shorter_questions_that_keep_the_situation(monkeypatch):
+    """Groq's free plan refused the full question (1. 1. 2027: 9,536 of 7,000 tokens)."""
+    from custom_components.oig_cloud.ai_eval import coordinator
+
+    box_id = "1234567890"
+    now = datetime(2026, 11, 5, 15, 0, 0, tzinfo=timezone.utc)
+    store, ai_calls, publishes = FakeStore(), [], []
+    _wire(monkeypatch, coordinator, _make_states(box_id, now), _future_timeline(now),
+          ADVICE_JSON, ai_calls, publishes, store)
+    offered = []
+
+    async def fake_ai(hass, entry, system_prompt, versions):
+        offered.extend(versions)
+        return ADVICE_JSON
+
+    monkeypatch.setattr(sys.modules["custom_components.oig_cloud.ai_eval.ai_client"],
+                        "generate_eval_report", fake_ai)
+    coord = coordinator.AiEvalCoordinator(FakeHass(), FakeConfigEntry(box_id=box_id))
+    coord._store = store
+    coord._ledger_entries = [
+        {"ts": now.timestamp() - 3600 - i, "at": "13:00", "kind": f"stara_{i}", "detail": "x" * 90}
+        for i in range(40)
+    ]
+    await coord._async_run_tick(now)
+
+    assert len(offered) == 3
+    assert len(offered[0]) > len(offered[1]) > len(offered[2])
+    situation = offered[0].split("ANOMALIE (právě teď)")[0]
+    assert all(text.startswith(situation) for text in offered)
+    assert all("grid_skok" in text for text in offered)
+    # System prompt and answer room take about 3,500 of Groq's 7,000 tokens.
+    assert len(offered[2]) - len(situation) < 2500

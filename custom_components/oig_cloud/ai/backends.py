@@ -27,6 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_TIMEOUT_S = 30
 MAX_TEXT_RESPONSE_CHARS = 64_000
 GROQ_TEXT_ANSWER_TOKENS = 2000
+REQUEST_TOO_LARGE = "request_too_large"
 MAX_TEXT_RESPONSE_BYTES = 128_000
 
 # Provider is a CO-EQUAL choice (SCOPE-REVISION #8). Deliberately NO "recommended"
@@ -224,6 +225,10 @@ def _classify_http_status(status: int) -> str:
     return "invalid_response"
 
 
+def _text_failure_code(status: int) -> str:
+    return REQUEST_TOO_LARGE if status == 413 else _classify_http_status(status)
+
+
 _PROVIDER_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 
 
@@ -387,19 +392,21 @@ class OpenAiCompatBackend:
         raise AiBackendError(last_code or "provider_unreachable", len(self._models))
 
     async def async_generate_text(
-        self, system_prompt: str, user_message: str,
+        self, system_prompt: str, user_message: str | Sequence[str],
     ) -> str | None:
         """Text-output variant: no json_object, returns raw markdown.
 
         Mirrors async_generate_data model-chain walk but WITHOUT
         response_format=json_object. Groq qwen reasoning_effort=none is
         preserved. Returns None only when every model in the chain fails.
+        ``user_message`` can be several versions of one question, longest first:
+        a model that refuses one for its size gets the next.
         """
         if self._model_cache and self._entry_id and self._provider:
             cached = self._model_cache.get(self._entry_id, self._provider)
             if cached:
                 started = time.monotonic()
-                result, code = await self._try_model_text(
+                result, code = await self._try_model_lengths(
                     cached, system_prompt, user_message,
                 )
                 if code is None:
@@ -414,7 +421,7 @@ class OpenAiCompatBackend:
 
         for model in self._models:
             started = time.monotonic()
-            result, code = await self._try_model_text(
+            result, code = await self._try_model_lengths(
                 model, system_prompt, user_message,
             )
             if code is None:
@@ -446,6 +453,18 @@ class OpenAiCompatBackend:
             options["reasoning_effort"] = "low"
         return options
 
+    async def _try_model_lengths(
+        self, model: str, system_prompt: str, user_message: str | Sequence[str],
+    ) -> tuple[str | None, str | None]:
+        """Ask one model, with the next shorter message while it is too large."""
+        messages = (user_message,) if isinstance(user_message, str) else tuple(user_message)
+        result: tuple[str | None, str | None] = (None, REQUEST_TOO_LARGE)
+        for message in messages:
+            result = await self._try_model_text(model, system_prompt, message)
+            if result[1] != REQUEST_TOO_LARGE:
+                break
+        return result
+
     async def _try_model_text(
         self, model: str, system_prompt: str, user_message: str,
     ) -> tuple[str | None, str | None]:
@@ -465,7 +484,7 @@ class OpenAiCompatBackend:
                 json=payload, timeout=DEFAULT_TIMEOUT_S,
             ) as resp:
                 if resp.status != 200:
-                    code = _classify_http_status(resp.status)
+                    code = _text_failure_code(resp.status)
                     _LOGGER.warning(
                         "AI text: provider=%s model=%s http=%s provider_code=%s tokens=%s",
                         self._provider, model, resp.status, await _provider_error_code(resp),

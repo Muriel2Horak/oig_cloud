@@ -664,3 +664,20 @@ async def test_a_custom_host_gets_no_groq_fields():
 
     assert await backend.async_generate_text("system", "user") == "rada"
     assert set(session.calls[0]) == {"model", "messages", "temperature"}
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_finds_the_question_too_long_gets_a_shorter_one():
+    class _Limited(_Session):
+        def post(self, url, **kw):
+            self.calls.append(kw["json"]["messages"][1]["content"])
+            fits = len(self.calls[-1]) < 20
+            return _TextResp("rada") if fits else _ErrResp(413, {"error": {"code": "rate_limit_exceeded"}})
+
+    session = _Limited(None)
+    backend = OpenAiCompatBackend(
+        session=session, base_url=PROVIDERS["groq"]["base_url"], api_key="gsk_x",
+        models=("qwen/a", "openai/gpt-oss-20b"), provider="groq")
+
+    assert await backend.async_generate_text("system", ["x" * 40, "x" * 30, "x" * 10, "x"]) == "rada"
+    assert [len(text) for text in session.calls] == [40, 30, 10]
